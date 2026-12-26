@@ -277,20 +277,20 @@ func Test_memrayManager_invoke(t *testing.T) {
 	// Save real implementations so after() functions can restore them.
 	realHandleReportInMountNs := handleReportInMountNs
 	realStageMemrayLib := stageMemrayLib
-	realRawFileInTargetPath := rawFileInTargetPath
-	realCheckRawFileExists := checkRawFileExists
+	realTargetRootPath := targetRootPath
 
-	// Default test overrides: no-op stageMemrayLib, use local path for raw file, always find raw file.
+	// The attach command of the tests creates this file, as the tracker does.
+	rawFilePath := filepath.Join(common.TmpDir(), config.ProfilingPrefix+"memray-raw-1000-1.bin")
+
+	// Default test overrides: no-op stageMemrayLib, use the local filesystem as the target.
 	stubTestHelpers := func() {
 		stageMemrayLib = func(_ string) (func(), error) { return func() {}, nil }
-		rawFileInTargetPath = func(_ string, rawFileName string) string { return rawFileName }
-		checkRawFileExists = func(_ string) (os.FileInfo, error) { return nil, nil }
+		targetRootPath = func(_ string) string { return "/" }
 	}
 	restoreTestHelpers := func() {
 		handleReportInMountNs = realHandleReportInMountNs
 		stageMemrayLib = realStageMemrayLib
-		rawFileInTargetPath = realRawFileInTargetPath
-		checkRawFileExists = realCheckRawFileExists
+		targetRootPath = realTargetRootPath
 	}
 
 	type fields struct {
@@ -318,12 +318,12 @@ func Test_memrayManager_invoke(t *testing.T) {
 
 				// Override handleReportInMountNs to write the result file directly,
 				// avoiding /proc/<pid>/root access which is unavailable in tests.
-				handleReportInMountNs = func(_ executil.Commander, _ *job.ProfilingJob, _, _, resultFileName string) error {
+				handleReportInMountNs = func(_ executil.Commander, _ *job.ProfilingJob, _ string, _ *os.File, resultFileName string) error {
 					return os.WriteFile(resultFileName, []byte("test flamegraph"), 0600)
 				}
 				commander := executil.NewMockCommander()
 				// attach command only — report is handled by the overridden var
-				commander.On("Command").Return(exec.Command("ls", common.TmpDir())).Once()
+				commander.On("Command").Return(exec.Command("touch", rawFilePath)).Once()
 				publisher := publish.NewFakePublisher()
 				publisher.On("Do").Return(nil)
 
@@ -365,11 +365,11 @@ func Test_memrayManager_invoke(t *testing.T) {
 				file.Write(filepath.Join(common.TmpDir(), config.ProfilingPrefix+"memray-raw-1000-1.bin"), "test")
 
 				// Override handleReportInMountNs to write report file directly.
-				handleReportInMountNs = func(_ executil.Commander, _ *job.ProfilingJob, _, _, resultFileName string) error {
+				handleReportInMountNs = func(_ executil.Commander, _ *job.ProfilingJob, _ string, _ *os.File, resultFileName string) error {
 					return os.WriteFile(resultFileName, []byte("summary output"), 0600)
 				}
 				commander := executil.NewMockCommander()
-				commander.On("Command").Return(exec.Command("ls", common.TmpDir())).Once()
+				commander.On("Command").Return(exec.Command("touch", rawFilePath)).Once()
 				publisher := publish.NewFakePublisher()
 				publisher.On("Do").Return(nil)
 
@@ -413,11 +413,11 @@ func Test_memrayManager_invoke(t *testing.T) {
 				file.Write(filepath.Join(common.TmpDir(), config.ProfilingPrefix+"memray-raw-1000-1.bin"), "test")
 
 				// Override handleReportInMountNs to write report file directly.
-				handleReportInMountNs = func(_ executil.Commander, _ *job.ProfilingJob, _, _, resultFileName string) error {
+				handleReportInMountNs = func(_ executil.Commander, _ *job.ProfilingJob, _ string, _ *os.File, resultFileName string) error {
 					return os.WriteFile(resultFileName, []byte("tree output"), 0600)
 				}
 				commander := executil.NewMockCommander()
-				commander.On("Command").Return(exec.Command("ls", common.TmpDir())).Once()
+				commander.On("Command").Return(exec.Command("touch", rawFilePath)).Once()
 				publisher := publish.NewFakePublisher()
 				publisher.On("Do").Return(nil)
 
@@ -495,11 +495,11 @@ func Test_memrayManager_invoke(t *testing.T) {
 				file.Write(filepath.Join(common.TmpDir(), config.ProfilingPrefix+"memray-raw-1000-1.bin"), "test")
 
 				// Override handleReportInMountNs to simulate report failure.
-				handleReportInMountNs = func(_ executil.Commander, _ *job.ProfilingJob, _, _, _ string) error {
+				handleReportInMountNs = func(_ executil.Commander, _ *job.ProfilingJob, _ string, _ *os.File, _ string) error {
 					return errors.New("report generation failed")
 				}
 				commander := executil.NewMockCommander()
-				commander.On("Command").Return(exec.Command("ls", common.TmpDir())).Once()
+				commander.On("Command").Return(exec.Command("touch", rawFilePath)).Once()
 				publisher := publish.NewFakePublisher()
 				publisher.On("Do").Return(nil)
 
@@ -540,13 +540,13 @@ func Test_memrayManager_invoke(t *testing.T) {
 				file.Write(filepath.Join(common.TmpDir(), config.ProfilingPrefix+"memray-raw-1000-1.bin"), "test")
 
 				// Override handleReportInMountNs to write the result file directly.
-				handleReportInMountNs = func(_ executil.Commander, _ *job.ProfilingJob, _, _, resultFileName string) error {
+				handleReportInMountNs = func(_ executil.Commander, _ *job.ProfilingJob, _ string, _ *os.File, resultFileName string) error {
 					return os.WriteFile(resultFileName, []byte("test flamegraph"), 0600)
 				}
 
 				commander := executil.NewMockCommander()
 				// attach command only — report is handled by the overridden var
-				commander.On("Command").Return(exec.Command("ls", common.TmpDir())).Once()
+				commander.On("Command").Return(exec.Command("touch", rawFilePath)).Once()
 				publisher := publish.NewFakePublisher()
 				publisher.On("Do").Return(errors.New("fake publisher with error"))
 
