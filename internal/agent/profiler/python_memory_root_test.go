@@ -1,11 +1,13 @@
 package profiler
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/josepdcs/kubectl-prof/api"
@@ -72,11 +74,20 @@ func assertContent(t *testing.T, path string, want string) {
 	assert.Equal(t, want, string(got))
 }
 
+func assertFiles(t *testing.T, dir string, want ...string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	got := []string{}
+	for _, entry := range entries {
+		got = append(got, entry.Name())
+	}
+	assert.ElementsMatch(t, want, got)
+}
+
 func assertEmptyDir(t *testing.T, path string) {
 	t.Helper()
-	entries, err := os.ReadDir(path)
-	require.NoError(t, err)
-	assert.Empty(t, entries)
+	assertFiles(t, path)
 }
 
 // memrayCommander replaces nsenter with shell commands that act as the target does.
@@ -136,12 +147,20 @@ func Test_stageMemrayLib_severalProcesses(t *testing.T) {
 			staged := target.root + target.lib
 			require.NoError(t, os.MkdirAll(filepath.Dir(staged), 0755))
 			require.NoError(t, os.WriteFile(staged, []byte(tt.original), 0640))
+			mapped, err := os.Open(staged)
+			require.NoError(t, err)
+			defer mapped.Close()
+			original, err := mapped.Stat()
+			require.NoError(t, err)
 
 			cleanup1, err := stageMemrayLib("1000")
 			require.NoError(t, err)
 			cleanup2, err := stageMemrayLib("2000")
 			require.NoError(t, err)
 			assertContent(t, staged, "agent library")
+			inUse, err := io.ReadAll(mapped)
+			require.NoError(t, err)
+			assert.Equal(t, tt.original, string(inUse), "a file that the target has open must not change")
 
 			cleanup1()
 			assertContent(t, staged, "agent library")
@@ -152,7 +171,9 @@ func Test_stageMemrayLib_severalProcesses(t *testing.T) {
 			assertContent(t, staged, tt.original)
 			info, err := os.Stat(staged)
 			require.NoError(t, err)
+			assert.True(t, os.SameFile(original, info))
 			assert.Equal(t, os.FileMode(0640), info.Mode())
+			assertFiles(t, filepath.Dir(staged), filepath.Base(staged))
 			assert.Empty(t, stageMemrayLibRefs)
 			assert.Empty(t, stageMemrayLibRoots)
 		})
@@ -263,11 +284,114 @@ func Test_stageMemrayLib_cleanupDoesNotFollowLink(t *testing.T) {
 	require.NoError(t, os.Symlink(filepath.Join(target.outside, "file"), staged))
 	cleanup()
 
+	assertContent(t, staged, "target library")
 	assertEmptyDir(t, target.outside)
 	assert.Empty(t, stageMemrayLibRefs)
 }
 
-func Test_writeInRoot_newFileMustNotExist(t *testing.T) {
+func Test_stageMemrayLib_undoAfterFailure(t *testing.T) {
+	tests := []struct {
+		name     string
+		original bool
+		// write acts instead of the write to the new file next to the library
+		write   func(f *os.File, staged string) error
+		wantErr error
+		want    []string
+	}{
+		{
+			name:     "should keep the library of the target when the write fails",
+			original: true,
+			write: func(f *os.File, _ string) error {
+				_, _ = f.WriteString("agent")
+				return syscall.ENOSPC
+			},
+			wantErr: syscall.ENOSPC,
+			want:    []string{"_inject.abi3.so"},
+		},
+		{
+			name: "should leave no file when the write fails and the target has no library",
+			write: func(f *os.File, _ string) error {
+				_, _ = f.WriteString("agent")
+				return syscall.ENOSPC
+			},
+			wantErr: syscall.ENOSPC,
+		},
+		{
+			name:     "should leave no file when the library of the target disappears",
+			original: true,
+			write: func(_ *os.File, staged string) error {
+				return os.Remove(staged)
+			},
+			wantErr: os.ErrNotExist,
+		},
+		{
+			name:     "should move the library of the target back when the new file disappears",
+			original: true,
+			write: func(_ *os.File, staged string) error {
+				return removeNewFile(staged)
+			},
+			wantErr: os.ErrNotExist,
+			want:    []string{"_inject.abi3.so"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			target := newMemrayTarget(t, "1000")
+			staged := target.root + target.lib
+			require.NoError(t, os.MkdirAll(filepath.Dir(staged), 0755))
+			if tt.original {
+				require.NoError(t, os.WriteFile(staged, []byte("target library"), 0755))
+			}
+			realWriteStagedFile := writeStagedFile
+			t.Cleanup(func() { writeStagedFile = realWriteStagedFile })
+			writeStagedFile = func(f *os.File, _ []byte) error { return tt.write(f, staged) }
+
+			cleanup, err := stageMemrayLib("1000")
+
+			require.ErrorIs(t, err, tt.wantErr)
+			assert.Nil(t, cleanup)
+			assertFiles(t, filepath.Dir(staged), tt.want...)
+			if len(tt.want) > 0 {
+				assertContent(t, staged, "target library")
+			}
+			assert.Empty(t, stageMemrayLibRefs)
+			assert.Empty(t, stageMemrayLibRoots)
+		})
+	}
+}
+
+func removeNewFile(staged string) error {
+	files, err := filepath.Glob(staged + ".*.tmp")
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		if err := os.Remove(file); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func Test_createInRoot_reportsFailedUndo(t *testing.T) {
+	target := newMemrayTarget(t)
+	root, err := os.OpenRoot(target.root)
+	require.NoError(t, err)
+	defer root.Close()
+	realWriteStagedFile := writeStagedFile
+	t.Cleanup(func() { writeStagedFile = realWriteStagedFile })
+	writeStagedFile = func(*os.File, []byte) error {
+		require.NoError(t, os.Remove(filepath.Join(target.root, "file")))
+		return syscall.ENOSPC
+	}
+
+	err = createInRoot(root, "file", []byte("new"))
+
+	require.ErrorIs(t, err, syscall.ENOSPC)
+	require.ErrorContains(t, err, "undo failed")
+}
+
+func Test_createInRoot_fileMustNotExist(t *testing.T) {
 	target := newMemrayTarget(t)
 	root, err := os.OpenRoot(target.root)
 	require.NoError(t, err)
@@ -275,8 +399,8 @@ func Test_writeInRoot_newFileMustNotExist(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(target.root, "file"), []byte("old"), 0644))
 	require.NoError(t, os.Symlink(filepath.Join(target.outside, "file"), filepath.Join(target.root, "link")))
 
-	require.ErrorIs(t, writeInRoot(root, "/file", []byte("new"), false), os.ErrExist)
-	require.ErrorIs(t, writeInRoot(root, "/link", []byte("new"), false), os.ErrExist)
+	require.ErrorIs(t, createInRoot(root, "file", []byte("new")), os.ErrExist)
+	require.ErrorIs(t, createInRoot(root, "link", []byte("new")), os.ErrExist)
 
 	assertContent(t, filepath.Join(target.root, "file"), "old")
 	assertEmptyDir(t, target.outside)
@@ -348,6 +472,15 @@ func Test_memrayManager_invoke_targetPaths(t *testing.T) {
 			given: func(t *testing.T, target memrayTarget) {
 				require.NoError(t, os.Remove(target.root+target.tmp))
 				require.NoError(t, os.Symlink(target.outside, target.root+target.tmp))
+			},
+			wantErr: "could not remove previous raw file",
+		},
+		{
+			name: "should fail when the directory is an absolute link that stays inside the root",
+			given: func(t *testing.T, target memrayTarget) {
+				require.NoError(t, os.Mkdir(filepath.Join(target.root, "var"), 0755))
+				require.NoError(t, os.Remove(target.root+target.tmp))
+				require.NoError(t, os.Symlink("/var", target.root+target.tmp))
 			},
 			wantErr: "could not remove previous raw file",
 		},

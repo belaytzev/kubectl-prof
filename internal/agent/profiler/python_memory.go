@@ -3,8 +3,8 @@ package profiler
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -57,7 +57,7 @@ func nameInRoot(path string) string {
 // openRegularInRoot opens an existing regular file under root. A symbolic link in place of the
 // file is an error: os.Root follows links that stay inside the root, even with O_NOFOLLOW.
 // O_NONBLOCK keeps the open from hanging if the file is swapped for a FIFO after the check.
-func openRegularInRoot(root *os.Root, path string, flag int) (*os.File, error) {
+func openRegularInRoot(root *os.Root, path string) (*os.File, error) {
 	want, err := root.Lstat(nameInRoot(path))
 	if err != nil {
 		return nil, err
@@ -65,7 +65,7 @@ func openRegularInRoot(root *os.Root, path string, flag int) (*os.File, error) {
 	if !want.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s under %s is not a regular file (%s)", path, root.Name(), want.Mode())
 	}
-	f, err := root.OpenFile(nameInRoot(path), flag|syscall.O_NONBLOCK, 0)
+	f, err := root.OpenFile(nameInRoot(path), os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -80,50 +80,86 @@ func openRegularInRoot(root *os.Root, path string, flag int) (*os.File, error) {
 	return f, nil
 }
 
-// writeInRoot writes data to path under root: into the existing regular file, or into a new
-// file that must not exist yet.
-func writeInRoot(root *os.Root, path string, data []byte, exists bool) error {
-	var f *os.File
-	var err error
-	if exists {
-		f, err = openRegularInRoot(root, path, os.O_WRONLY)
-	} else {
-		f, err = root.OpenFile(nameInRoot(path), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0755)
-	}
-	if err != nil {
-		return err
-	}
-	if err = f.Truncate(0); err == nil {
-		_, err = f.Write(data)
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
+// writeStagedFile writes data to a new file. Exposed as a package-level var so tests can make
+// the write fail.
+var writeStagedFile = func(f *os.File, data []byte) error {
+	_, err := f.Write(data)
 	return err
 }
 
-// stageInRoot writes data to path under root and returns the previous content, if there was any.
-func stageInRoot(root *os.Root, path string, data []byte) (oldData []byte, hadOrig bool, err error) {
-	if err := root.MkdirAll(nameInRoot(filepath.Dir(path)), 0755); err != nil {
-		return nil, false, err
+// withUndoError adds the error of a failed undo step to err.
+func withUndoError(err error, undoErr error) error {
+	if undoErr == nil {
+		return err
 	}
-	old, err := openRegularInRoot(root, path, os.O_RDONLY)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, false, writeInRoot(root, path, data, false)
+	return fmt.Errorf("%w (undo failed: %s)", err, undoErr)
+}
+
+// createInRoot writes data to a new file under root and removes the file if the write fails.
+func createInRoot(root *os.Root, name string, data []byte) error {
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0755)
+	if err != nil {
+		return err
+	}
+	err = writeStagedFile(f, data)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
 	}
 	if err != nil {
-		return nil, false, err
+		return withUndoError(err, root.Remove(name))
 	}
-	defer old.Close()
-	oldData, err = io.ReadAll(old)
-	if err != nil {
-		return nil, false, err
+	return nil
+}
+
+// stageInRoot puts data at path under root. It moves an existing file aside and returns its new
+// name, or "" if there was no file. The existing file is never written to, because a process of
+// the target may have it mapped. On error the file at path stays as it was.
+func stageInRoot(root *os.Root, path string, data []byte) (backup string, err error) {
+	name := nameInRoot(path)
+	if err := root.MkdirAll(filepath.Dir(name), 0755); err != nil {
+		return "", err
 	}
-	return oldData, true, writeInRoot(root, path, data, true)
+	info, err := root.Lstat(name)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	exists := err == nil
+	if exists && !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file (%s)", path, info.Mode())
+	}
+
+	unique := name + "." + rand.Text()
+	staged := unique + ".tmp"
+	if err := createInRoot(root, staged, data); err != nil {
+		return "", err
+	}
+	if exists {
+		backup = unique + ".orig"
+		if err := root.Rename(name, backup); err != nil {
+			return "", withUndoError(err, root.Remove(staged))
+		}
+	}
+	if err := root.Rename(staged, name); err != nil {
+		if exists {
+			err = withUndoError(err, root.Rename(backup, name))
+		}
+		return "", withUndoError(err, root.Remove(staged))
+	}
+	return backup, nil
+}
+
+// unstageInRoot reverts stageInRoot.
+func unstageInRoot(root *os.Root, path string, backup string) error {
+	if backup == "" {
+		return root.Remove(nameInRoot(path))
+	}
+	return root.Rename(backup, nameInRoot(path))
 }
 
 // removeInTarget removes path under the target's root. A missing file is not an error, but a
 // missing root is: it means that the target has exited.
+// A directory of the path that is an absolute link (for example /tmp -> /var/tmp) is an error,
+// even if it stays inside the container: os.Root does not follow absolute links.
 func removeInTarget(pid string, path string) error {
 	root, err := os.OpenRoot(targetRootPath(pid))
 	if err != nil {
@@ -162,15 +198,15 @@ var locateMemrayLib = func() (string, error) {
 //
 // Multiple PIDs from the same container share a mount namespace, so libSrc under each PID's root
 // is the same physical file. The staging state is ref-counted by libSrc: the first caller stages
-// the file and saves the original; subsequent callers for the same libSrc increment the counter
-// without re-reading. The last cleanup decrements to zero and performs the actual restore/remove
+// the file and moves the original aside; subsequent callers for the same libSrc only increment
+// the counter. The last cleanup decrements to zero and performs the actual restore/remove
 // through the root that the first caller opened, which stays valid after that PID exits.
+// If the agent is killed before the cleanup, the original stays next to the library as *.orig.
 var (
-	stageMemrayLibMu        sync.Mutex
-	stageMemrayLibRefs      = map[string]int{}
-	stageMemrayLibOriginals = map[string][]byte{}
-	stageMemrayLibHadOrig   = map[string]bool{}
-	stageMemrayLibRoots     = map[string]*os.Root{}
+	stageMemrayLibMu      sync.Mutex
+	stageMemrayLibRefs    = map[string]int{}
+	stageMemrayLibBackups = map[string]string{}
+	stageMemrayLibRoots   = map[string]*os.Root{}
 )
 
 var stageMemrayLib = func(pid string) (func(), error) {
@@ -187,18 +223,17 @@ var stageMemrayLib = func(pid string) (func(), error) {
 	stageMemrayLibMu.Lock()
 	defer stageMemrayLibMu.Unlock()
 	if stageMemrayLibRefs[libSrc] == 0 {
-		// First reference: save original and stage the file.
+		// First reference: move the original aside and stage the file.
 		root, err := os.OpenRoot(targetRootPath(pid))
 		if err != nil {
 			return nil, fmt.Errorf("could not open target root: %w", err)
 		}
-		oldData, hadOrig, err := stageInRoot(root, libSrc, data)
+		backup, err := stageInRoot(root, libSrc, data)
 		if err != nil {
 			_ = root.Close()
 			return nil, fmt.Errorf("could not stage %s under %s: %w", libSrc, root.Name(), err)
 		}
-		stageMemrayLibHadOrig[libSrc] = hadOrig
-		stageMemrayLibOriginals[libSrc] = oldData
+		stageMemrayLibBackups[libSrc] = backup
 		stageMemrayLibRoots[libSrc] = root
 	}
 	stageMemrayLibRefs[libSrc]++
@@ -209,19 +244,12 @@ var stageMemrayLib = func(pid string) (func(), error) {
 		stageMemrayLibRefs[libSrc]--
 		if stageMemrayLibRefs[libSrc] == 0 {
 			root := stageMemrayLibRoots[libSrc]
-			var err error
-			if stageMemrayLibHadOrig[libSrc] {
-				err = writeInRoot(root, libSrc, stageMemrayLibOriginals[libSrc], true)
-			} else {
-				err = root.Remove(nameInRoot(libSrc))
-			}
-			if err != nil {
+			if err := unstageInRoot(root, libSrc, stageMemrayLibBackups[libSrc]); err != nil {
 				log.WarningLogLn(fmt.Sprintf("could not restore memray inject library %s (library may remain staged): %s", libSrc, err))
 			}
 			_ = root.Close()
 			delete(stageMemrayLibRefs, libSrc)
-			delete(stageMemrayLibOriginals, libSrc)
-			delete(stageMemrayLibHadOrig, libSrc)
+			delete(stageMemrayLibBackups, libSrc)
 			delete(stageMemrayLibRoots, libSrc)
 		}
 	}, nil
@@ -380,7 +408,7 @@ func (p *memrayManager) invoke(job *job.ProfilingJob, pid string) (error, time.D
 	root, err := os.OpenRoot(targetRootPath(pid))
 	if err == nil {
 		defer root.Close()
-		rawFile, err = openRegularInRoot(root, rawFileName, os.O_RDONLY)
+		rawFile, err = openRegularInRoot(root, rawFileName)
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		log.WarningLogLn(fmt.Sprintf("raw file %s not found for PID %s after profiling interval (target may have exited): %s", rawFileName, pid, err))
@@ -410,7 +438,8 @@ func (p *memrayManager) invoke(job *job.ProfilingJob, pid string) (error, time.D
 // (via nsenter --mount) so the target's own Python/memray installation is used. This avoids
 // format incompatibility when the target has a different memray version than the profiling container.
 // The command gets the raw file and the flamegraph output as inherited file descriptors, so it
-// resolves no path that the target controls and writes no file into the target.
+// does not look up these two files by a path in the target. The python3 interpreter and the
+// memray module still come from the target.
 // Exposed as a package-level var so tests can override it without /proc filesystem access.
 var handleReportInMountNs = func(commander executil.Commander, job *job.ProfilingJob, pid string, rawFile *os.File, resultFileName string) error {
 	// exec.Cmd.ExtraFiles start at descriptor 3.
