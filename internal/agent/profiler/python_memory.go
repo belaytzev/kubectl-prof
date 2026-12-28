@@ -148,12 +148,24 @@ func stageMemrayLib(root *os.Root, path string, src io.Reader) (undo func() erro
 	if err != nil {
 		return nil, err
 	}
+	// The open file keeps its inode number in use. Otherwise a file that replaces the staged one
+	// could get the same number, and undo would take it for the staged file.
+	held, err := root.OpenFile(staged, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, withUndoError(err, root.Remove(staged))
+	}
+	defer func() {
+		if err != nil {
+			_ = held.Close()
+		}
+	}()
 	if exists {
 		if err := root.Rename(name, backup); err != nil {
 			return nil, withUndoError(err, root.Remove(staged))
 		}
 	}
 	undo = func() error {
+		defer func() { _ = held.Close() }()
 		current, err := root.Lstat(name)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
