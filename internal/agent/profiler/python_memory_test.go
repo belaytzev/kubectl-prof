@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -309,6 +308,7 @@ func TestMemrayProfiler_Invoke(t *testing.T) {
 }
 
 func TestMemrayProfiler_CleanUp(t *testing.T) {
+	t.Cleanup(func() { memrayStagesClosed = false })
 	type fields struct {
 		MemrayProfiler *MemrayProfiler
 	}
@@ -371,28 +371,25 @@ func Test_memrayManager_invoke(t *testing.T) {
 	// Save real implementations so after() functions can restore them.
 	realHandleReport := handleReport
 	realStageMemrayPackage := stageMemrayPackage
-	realCopyDir := copyDir
-	realRawFileInTargetPath := rawFileInTargetPath
-	realCheckRawFileExists := checkRawFileExists
+	realTargetRootPath := targetRootPath
+	realCheckRawFile := checkRawFile
 	realCopyRawFileFromTarget := copyRawFileFromTarget
 	realPidExists := pidExists
 
-	// Default test overrides: no-op stageMemrayPackage, use local path for raw file, always find raw file,
-	// no-op copy (raw file is already local in tests).
+	// Default test overrides: no-op stageMemrayPackage, use the local filesystem as the target,
+	// always find raw file, no-op copy (raw file is already local in tests).
 	stubTestHelpers := func() {
-		stageMemrayPackage = func(_ string) (func(), error) { return func() {}, nil }
-		copyDir = func(_, _ string) error { return nil }
-		rawFileInTargetPath = func(_ string, rawFileName string) string { return rawFileName }
-		checkRawFileExists = func(_ string) (os.FileInfo, error) { return nil, nil }
-		copyRawFileFromTarget = func(src string, dst string) error { return nil }
+		stageMemrayPackage = func(_ string) (string, func(), error) { return "", func() {}, nil }
+		targetRootPath = func(_ string) string { return "/" }
+		checkRawFile = func(_, _ string) error { return nil }
+		copyRawFileFromTarget = func(_, _, _ string) error { return nil }
 		pidExists = func(_ string) bool { return true }
 	}
 	restoreTestHelpers := func() {
 		handleReport = realHandleReport
 		stageMemrayPackage = realStageMemrayPackage
-		copyDir = realCopyDir
-		rawFileInTargetPath = realRawFileInTargetPath
-		checkRawFileExists = realCheckRawFileExists
+		targetRootPath = realTargetRootPath
+		checkRawFile = realCheckRawFile
 		copyRawFileFromTarget = realCopyRawFileFromTarget
 		pidExists = realPidExists
 	}
@@ -514,8 +511,8 @@ func Test_memrayManager_invoke(t *testing.T) {
 			given: func() (fields, args) {
 				stubTestHelpers()
 				// Stage fails because PID is gone, and pidExists confirms it.
-				stageMemrayPackage = func(_ string) (func(), error) {
-					return nil, fmt.Errorf("could not detect target Python version")
+				stageMemrayPackage = func(_ string) (string, func(), error) {
+					return "", nil, fmt.Errorf("could not detect target Python version")
 				}
 				pidExists = func(_ string) bool { return false }
 				commander := executil.NewMockCommander()
@@ -553,8 +550,8 @@ func Test_memrayManager_invoke(t *testing.T) {
 			name: "should fail staging when PID still exists",
 			given: func() (fields, args) {
 				stubTestHelpers()
-				stageMemrayPackage = func(_ string) (func(), error) {
-					return nil, fmt.Errorf("could not stage memray package: permission denied")
+				stageMemrayPackage = func(_ string) (string, func(), error) {
+					return "", nil, fmt.Errorf("could not stage memray package: permission denied")
 				}
 				pidExists = func(_ string) bool { return true }
 				commander := executil.NewMockCommander()
@@ -676,7 +673,7 @@ func Test_memrayManager_invoke(t *testing.T) {
 
 				// Override handleReport to not be called — instead override copyRawFileFromTarget to fail.
 				handleReport = realHandleReport
-				copyRawFileFromTarget = func(src string, dst string) error {
+				copyRawFileFromTarget = func(_, src, _ string) error {
 					return fmt.Errorf("could not read raw file from target at %s: permission denied", src)
 				}
 				commander := executil.NewMockCommander()
@@ -779,96 +776,6 @@ func Test_memrayManager_invoke(t *testing.T) {
 			}
 		})
 	}
-}
-
-
-func Test_stageMemrayPackage(t *testing.T) {
-	realStageMemrayPackage := stageMemrayPackage
-	realDetect := detectTargetPythonVersion
-	realCopyDir := copyDir
-	defer func() {
-		stageMemrayPackage = realStageMemrayPackage
-		detectTargetPythonVersion = realDetect
-		copyDir = realCopyDir
-	}()
-
-	t.Run("should stage successfully via override", func(t *testing.T) {
-		cleanupCalled := false
-		stageMemrayPackage = func(pid string) (func(), error) {
-			assert.Equal(t, "1234", pid)
-			return func() { cleanupCalled = true }, nil
-		}
-
-		cleanup, err := stageMemrayPackage("1234")
-		require.NoError(t, err)
-		require.NotNil(t, cleanup)
-		cleanup()
-		assert.True(t, cleanupCalled)
-	})
-
-	t.Run("should return error when Python version detection fails", func(t *testing.T) {
-		stageMemrayPackage = func(pid string) (func(), error) {
-			return nil, fmt.Errorf("could not detect target Python version for memray staging: version unknown")
-		}
-
-		_, err := stageMemrayPackage("1234")
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "could not detect target Python version")
-	})
-
-	t.Run("should select correct version based on target Python", func(t *testing.T) {
-		var selectedVersion string
-		stageMemrayPackage = func(pid string) (func(), error) {
-			ver, err := detectTargetPythonVersion(pid)
-			if err != nil {
-				return nil, err
-			}
-			selectedVersion = ver
-			return func() {}, nil
-		}
-		detectTargetPythonVersion = func(pid string) (string, error) {
-			return "3.11", nil
-		}
-
-		cleanup, err := stageMemrayPackage("1234")
-		require.NoError(t, err)
-		require.NotNil(t, cleanup)
-		assert.Equal(t, "3.11", selectedVersion)
-	})
-
-	t.Run("cleanup should remove staged directory", func(t *testing.T) {
-		stagingDir := filepath.Join(os.TempDir(), "test-staging-cleanup")
-		require.NoError(t, os.MkdirAll(filepath.Join(stagingDir, "memray"), 0755))
-		require.NoError(t, os.WriteFile(filepath.Join(stagingDir, "memray", "__init__.py"), []byte("# memray"), 0644))
-
-		stageMemrayPackage = func(pid string) (func(), error) {
-			return func() {
-				_ = os.RemoveAll(stagingDir)
-			}, nil
-		}
-
-		cleanup, err := stageMemrayPackage("1234")
-		require.NoError(t, err)
-		cleanup()
-
-		_, err = os.Stat(stagingDir)
-		assert.True(t, os.IsNotExist(err), "staging directory should be removed after cleanup")
-	})
-
-	t.Run("should propagate copyDir errors", func(t *testing.T) {
-		stageMemrayPackage = func(pid string) (func(), error) {
-			err := copyDir("/non/existent/src", "/tmp/dst")
-			if err != nil {
-				return nil, fmt.Errorf("could not stage memray package: %w", err)
-			}
-			return func() {}, nil
-		}
-		copyDir = realCopyDir
-
-		_, err := stageMemrayPackage("1234")
-		require.Error(t, err)
-		assert.True(t, strings.Contains(err.Error(), "could not stage memray package"))
-	})
 }
 
 func Test_waitForProfilingInterval(t *testing.T) {

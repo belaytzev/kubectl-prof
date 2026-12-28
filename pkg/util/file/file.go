@@ -170,10 +170,35 @@ func Move(src, dst string) error {
 	return os.Rename(src, dst)
 }
 
-// CopyDir recursively copies a directory tree from src to dst,
-// preserving file permissions. The destination directory is created
-// if it does not exist.
-func CopyDir(src, dst string) error {
+// CreateInRoot writes the content of src to a new file under root and returns the info of the
+// file. It removes the file if the write fails. An entry that already exists is an error, and a
+// symbolic link in place of the file is never followed.
+func CreateInRoot(root *os.Root, name string, src io.Reader, perm fs.FileMode) (fs.FileInfo, error) {
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return nil, err
+	}
+	_, err = io.Copy(f, src)
+	info, statErr := f.Stat()
+	if err == nil {
+		err = statErr
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		if removeErr := root.Remove(name); removeErr != nil {
+			err = fmt.Errorf("%w (undo failed: %s)", err, removeErr)
+		}
+		return nil, err
+	}
+	return info, nil
+}
+
+// CopyDir recursively copies the content of the src directory into dst,
+// preserving file permissions. An entry that already exists in dst is an
+// error, and a symbolic link in dst is never followed.
+func CopyDir(src string, dst *os.Root) error {
 	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -182,19 +207,23 @@ func CopyDir(src, dst string) error {
 		if err != nil {
 			return err
 		}
-		dstPath := filepath.Join(dst, relPath)
 		if d.IsDir() {
-			return os.MkdirAll(dstPath, 0755)
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
+			if relPath == "." {
+				return nil
+			}
+			return dst.Mkdir(relPath, 0755)
 		}
 		info, err := d.Info()
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(dstPath, data, info.Mode())
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = f.Close() }()
+		_, err = CreateInRoot(dst, relPath, f, info.Mode().Perm())
+		return err
 	})
 }
 

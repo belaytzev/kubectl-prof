@@ -2,6 +2,7 @@ package file
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -722,6 +723,107 @@ func TestMove(t *testing.T) {
 	}
 }
 
+func copyDirToRoot(src, dst string) error {
+	if err := os.MkdirAll(dst, 0755); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dst)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	return CopyDir(src, root)
+}
+
+type readerFunc func(p []byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestCreateInRoot(t *testing.T) {
+	newRoot := func(t *testing.T) *os.Root {
+		root, err := os.OpenRoot(t.TempDir())
+		assert.NoError(t, err)
+		t.Cleanup(func() { _ = root.Close() })
+		return root
+	}
+
+	t.Run("should return the info of the new file", func(t *testing.T) {
+		root := newRoot(t)
+
+		info, err := CreateInRoot(root, "file", strings.NewReader("new"), 0600)
+
+		assert.NoError(t, err)
+		got, err := root.Lstat("file")
+		assert.NoError(t, err)
+		assert.True(t, os.SameFile(info, got))
+		assert.Equal(t, int64(3), got.Size())
+		assert.Equal(t, os.FileMode(0600), got.Mode())
+	})
+
+	t.Run("should remove the file when the write fails", func(t *testing.T) {
+		root := newRoot(t)
+		src := readerFunc(func(p []byte) (int, error) { return copy(p, "part"), assert.AnError })
+
+		_, err := CreateInRoot(root, "file", src, 0600)
+
+		assert.ErrorIs(t, err, assert.AnError)
+		_, err = root.Lstat("file")
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	t.Run("should report a failed undo", func(t *testing.T) {
+		root := newRoot(t)
+		src := readerFunc(func([]byte) (int, error) { return 0, errors.Join(assert.AnError, root.Remove("file")) })
+
+		_, err := CreateInRoot(root, "file", src, 0600)
+
+		assert.ErrorIs(t, err, assert.AnError)
+		assert.ErrorContains(t, err, "undo failed")
+	})
+}
+
+func TestCopyDir_existingEntry(t *testing.T) {
+	tests := []struct {
+		name  string
+		given func(t *testing.T, dst, outside string)
+	}{
+		{
+			name: "should fail when the file exists",
+			given: func(t *testing.T, dst, _ string) {
+				assert.NoError(t, os.WriteFile(filepath.Join(dst, "a.txt"), []byte("old"), 0644))
+			},
+		},
+		{
+			name: "should fail when a link is in place of the file",
+			given: func(t *testing.T, dst, outside string) {
+				assert.NoError(t, os.Symlink(filepath.Join(outside, "a.txt"), filepath.Join(dst, "a.txt")))
+			},
+		},
+		{
+			name: "should fail when a link is in place of the directory",
+			given: func(t *testing.T, dst, outside string) {
+				assert.NoError(t, os.Symlink(outside, filepath.Join(dst, "sub")))
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src, dst, outside := t.TempDir(), t.TempDir(), t.TempDir()
+			assert.NoError(t, os.Mkdir(filepath.Join(src, "sub"), 0755))
+			assert.NoError(t, os.WriteFile(filepath.Join(src, "a.txt"), []byte("new"), 0644))
+			assert.NoError(t, os.WriteFile(filepath.Join(src, "sub", "b.txt"), []byte("new"), 0644))
+			tt.given(t, dst, outside)
+
+			err := copyDirToRoot(src, dst)
+
+			assert.ErrorIs(t, err, os.ErrExist)
+			entries, err := os.ReadDir(outside)
+			assert.NoError(t, err)
+			assert.Empty(t, entries)
+		})
+	}
+}
+
 func TestCopyDir(t *testing.T) {
 	type args struct {
 		src string
@@ -745,7 +847,7 @@ func TestCopyDir(t *testing.T) {
 				return args{src: src, dst: dst}
 			},
 			when: func(args args) error {
-				return CopyDir(args.src, args.dst)
+				return copyDirToRoot(args.src, args.dst)
 			},
 			then: func(t *testing.T, args args, err error) {
 				assert.NoError(t, err)
@@ -764,29 +866,6 @@ func TestCopyDir(t *testing.T) {
 			},
 		},
 		{
-			name: "should create destination directory if it does not exist",
-			given: func() args {
-				src := filepath.Join(os.TempDir(), "test-copydir-newdst-src")
-				dst := filepath.Join(os.TempDir(), "test-copydir-newdst-dst", "nested")
-				_ = os.MkdirAll(src, 0755)
-				_ = os.WriteFile(filepath.Join(src, "file.txt"), []byte("hello"), 0644)
-				return args{src: src, dst: dst}
-			},
-			when: func(args args) error {
-				return CopyDir(args.src, args.dst)
-			},
-			then: func(t *testing.T, args args, err error) {
-				assert.NoError(t, err)
-				data, readErr := os.ReadFile(filepath.Join(args.dst, "file.txt"))
-				assert.NoError(t, readErr)
-				assert.Equal(t, "hello", string(data))
-			},
-			after: func(args args) {
-				_ = os.RemoveAll(args.src)
-				_ = os.RemoveAll(filepath.Join(os.TempDir(), "test-copydir-newdst-dst"))
-			},
-		},
-		{
 			name: "should preserve file permissions",
 			given: func() args {
 				src := filepath.Join(os.TempDir(), "test-copydir-perm-src")
@@ -797,7 +876,7 @@ func TestCopyDir(t *testing.T) {
 				return args{src: src, dst: dst}
 			},
 			when: func(args args) error {
-				return CopyDir(args.src, args.dst)
+				return copyDirToRoot(args.src, args.dst)
 			},
 			then: func(t *testing.T, args args, err error) {
 				assert.NoError(t, err)
@@ -823,7 +902,7 @@ func TestCopyDir(t *testing.T) {
 				return args{src: "/non/existent/path", dst: filepath.Join(os.TempDir(), "test-copydir-err-dst")}
 			},
 			when: func(args args) error {
-				return CopyDir(args.src, args.dst)
+				return copyDirToRoot(args.src, args.dst)
 			},
 			then: func(t *testing.T, args args, err error) {
 				assert.Error(t, err)

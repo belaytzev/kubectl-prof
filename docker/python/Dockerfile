@@ -88,8 +88,10 @@ COPY --from=memray314 /opt/memray/3.14 /opt/memray/3.14
 
 # Patch memray payload to include sys.path insertion for staged package.
 # The PAYLOAD string in attach.py is executed inside the target process via PyEval_EvalCode().
-# Prepending sys.path.insert ensures the target can find the staged memray package at
-# /tmp/.kubectl-prof-memray/ even when memray is not installed in the target.
+# Prepending sys.path.insert ensures the target can find the staged memray package even when
+# memray is not installed in the target. The agent stages it into a directory with a random
+# name and passes the path to `memray attach` in KUBECTL_PROF_MEMRAY_DIR. The path leaves
+# sys.path after the import: another user could create the directory again after cleanup.
 # In memray 1.19.1, the PAYLOAD imports are: import sys / from contextlib import suppress / import memray
 COPY <<'PATCH' /tmp/patch_memray.py
 import pathlib
@@ -100,8 +102,16 @@ code = attach.read_text()
 old = 'from contextlib import suppress\n\nimport memray'
 new = (
     'from contextlib import suppress\n\n'
-    'sys.path.insert(0, "/tmp/.kubectl-prof-memray")\n'
-    'import memray'
+    'staging_dir = """ + repr(os.environ.get("KUBECTL_PROF_MEMRAY_DIR", "")) + """\n'
+    'if staging_dir:\n'
+    '    sys.path.insert(0, staging_dir)\n'
+    'try:\n'
+    '    import memray\n'
+    'finally:\n'
+    '    if staging_dir:\n'
+    '        with suppress(ValueError):\n'
+    '            sys.path.remove(staging_dir)\n'
+    '        sys.path_importer_cache.pop(staging_dir, None)'
 )
 code = code.replace(old, new, 1)
 assert 'sys.path.insert' in code, (

@@ -3,7 +3,9 @@ package profiler
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/agrison/go-commons-lang/stringUtils"
@@ -19,6 +22,7 @@ import (
 	"github.com/josepdcs/kubectl-prof/internal/agent/config"
 	"github.com/josepdcs/kubectl-prof/internal/agent/job"
 	"github.com/josepdcs/kubectl-prof/internal/agent/profiler/common"
+	"github.com/josepdcs/kubectl-prof/internal/agent/profiler/jvm"
 	"github.com/josepdcs/kubectl-prof/internal/agent/util"
 	executil "github.com/josepdcs/kubectl-prof/internal/agent/util/exec"
 	"github.com/josepdcs/kubectl-prof/internal/agent/util/publish"
@@ -30,18 +34,28 @@ import (
 const (
 	memrayLocation         = "/app/memray"
 	memrayDelayBetweenJobs = 2 * time.Second
-	memrayStagingDir       = "/tmp/.kubectl-prof-memray"
-	procRootPath           = "/proc/%s/root%s"
+	// memrayStagingPrefix is the path prefix of the staging directory in the target. The full
+	// name is random, so the target cannot create the directory in advance.
+	memrayStagingPrefix = "/tmp/.kubectl-prof-memray-"
+	// memrayStagingEnv passes the staging directory to the patched payload of memray attach
+	// (see docker/python/Dockerfile).
+	memrayStagingEnv = "KUBECTL_PROF_MEMRAY_DIR"
 )
+
+// memrayPackagesDir holds one memray package per Python version in the profiling container.
+// It is a var so that tests can override it.
+var memrayPackagesDir = "/opt/memray"
 
 // memrayCommand runs memray attach --aggregate inside the target's network namespace via nsenter.
 // --aggregate makes the tracker write directly to a file (no TCP back-channel), which avoids
 // gevent's socket monkey-patching breaking the connection.
-var memrayCommand = func(commander executil.Commander, job *job.ProfilingJob, pid string, rawFileName string) *exec.Cmd {
+var memrayCommand = func(commander executil.Commander, job *job.ProfilingJob, pid string, rawFileName string, stagingDir string) *exec.Cmd {
 	interval := strconv.Itoa(int(job.Interval.Seconds()))
 	netNs := fmt.Sprintf("/proc/%s/ns/net", pid)
 	args := []string{"--net=" + netNs, "--", memrayLocation, "attach", "--aggregate", "--verbose", "-o", rawFileName, "--duration", interval, pid}
-	return commander.Command("nsenter", args...)
+	cmd := commander.Command("nsenter", args...)
+	cmd.Env = append(cmd.Environ(), memrayStagingEnv+"="+stagingDir)
+	return cmd
 }
 
 // libpythonRe matches lines in /proc/<pid>/maps that reference a libpython3.XX shared library.
@@ -78,120 +92,296 @@ var detectTargetPythonVersion = func(pid string) (string, error) {
 	return "", fmt.Errorf("could not detect Python version for PID %s: no libpython in /proc/%s/maps and binary name has no version (statically-linked Python not supported)", pid, pid)
 }
 
-// copyDir delegates to file.CopyDir so it can be overridden in tests.
-var copyDir = file.CopyDir
+// targetRootPath returns the path of the target's root directory. Exposed as a package-level var
+// so tests can use a temporary directory as the root.
+var targetRootPath = func(pid string) string {
+	return fmt.Sprintf("/proc/%s/root", pid)
+}
 
-// stageMemrayPackage stages the version-matched memray package and _inject.abi3.so into the
-// target container's filesystem. The full package is copied to /tmp/.kubectl-prof-memray/ so
-// the patched payload's sys.path.insert can find it, and _inject.abi3.so is placed at its
-// agent-install path so gdb's dlopen() can find it.
-//
-// Multiple PIDs from the same container share a mount namespace, so their
-// /proc/<pid>/root/ paths all resolve to the same physical filesystem. The staging
-// state is ref-counted: the first caller stages the files; subsequent callers increment
-// the counter. The last cleanup decrements to zero and performs the actual removal,
-// trying each known PID's /proc path in turn so that a stale path (from a PID that
-// exited mid-profiling) does not prevent cleanup.
-var (
-	stageMemrayPackageMu        sync.Mutex
-	stageMemrayPackageRefs      = map[string]int{}
-	stageMemrayPackageOriginals = map[string][]byte{}
-	stageMemrayPackageHadOrig   = map[string]bool{}
-	stageMemrayPackagePIDs      = map[string][]string{}
-)
+// targetUID returns the filesystem user ID of the target process.
+// Exposed as a package-level var so tests can override it.
+var targetUID = jvm.TargetUID
 
-var stageMemrayPackage = func(pid string) (func(), error) {
-	// Detect target Python version to select the correct memray build.
-	pyVersion, err := detectTargetPythonVersion(pid)
-	if err != nil {
-		return nil, fmt.Errorf("could not detect target Python version for memray staging: %w", err)
+// nameInRoot turns an absolute path of the target into the relative name that os.Root expects.
+// A directory of the path that is an absolute link (for example /tmp -> /var/tmp) is an error,
+// even if it stays inside the container: os.Root does not follow absolute links.
+func nameInRoot(path string) string {
+	return strings.TrimPrefix(path, "/")
+}
+
+// withUndoError adds the error of a failed undo step to err.
+func withUndoError(err error, undoErr error) error {
+	if undoErr == nil {
+		return err
+	}
+	return fmt.Errorf("%w (undo failed: %s)", err, undoErr)
+}
+
+// chownMemrayDir gives dir to the user uid of the target. Exposed as a package-level var so tests
+// can run without root.
+var chownMemrayDir = func(dir *os.Root, uid int) error {
+	return dir.Chown(".", uid, -1)
+}
+
+// stageMemrayLib puts the content of src at path under root and returns a function that reverts
+// this. It moves an existing file aside and never writes to it, because a process of the target
+// may have it mapped. If the agent is killed before the revert, the original stays next to path
+// as *.orig. It also stays there if another agent has replaced the file at path: the revert then
+// changes nothing, because it could put the library of an agent over the original.
+func stageMemrayLib(root *os.Root, path string, src io.Reader) (undo func() error, err error) {
+	name := nameInRoot(path)
+	if err := root.MkdirAll(filepath.Dir(name), 0755); err != nil {
+		return nil, err
+	}
+	info, err := root.Lstat(name)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	exists := err == nil
+	if exists && !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file (%s)", path, info.Mode())
 	}
 
-	// Locate _inject.abi3.so in the agent's memray installation.
+	unique := name + "." + rand.Text()
+	staged, backup := unique+".tmp", unique+".orig"
+	stagedInfo, err := file.CreateInRoot(root, staged, src, 0755)
+	if err != nil {
+		return nil, err
+	}
+	if exists {
+		if err := root.Rename(name, backup); err != nil {
+			return nil, withUndoError(err, root.Remove(staged))
+		}
+	}
+	undo = func() error {
+		current, err := root.Lstat(name)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		replaced := err == nil && !os.SameFile(stagedInfo, current)
+		switch {
+		case replaced && exists:
+			return fmt.Errorf("%s was replaced after staging, the original stays at /%s", path, backup)
+		case replaced:
+			return fmt.Errorf("%s was replaced after staging", path)
+		case exists:
+			return root.Rename(backup, name)
+		default:
+			return root.Remove(name)
+		}
+	}
+	if err := root.Rename(staged, name); err != nil {
+		if exists {
+			err = withUndoError(err, undo())
+		}
+		return nil, withUndoError(err, root.Remove(staged))
+	}
+	return undo, nil
+}
+
+// stageMemrayDir copies the src directory into a new directory under root, at path. Only the
+// user uid of the target can open the new directory.
+func stageMemrayDir(root *os.Root, path string, src string, uid int) (undo func() error, err error) {
+	name := nameInRoot(path)
+	if err := root.MkdirAll(filepath.Dir(name), 0755); err != nil {
+		return nil, err
+	}
+	if err := root.Mkdir(name, 0700); err != nil {
+		return nil, err
+	}
+	undo = func() error { return root.RemoveAll(name) }
+	if err := fillMemrayDir(root, name, src, uid); err != nil {
+		return nil, withUndoError(err, undo())
+	}
+	return undo, nil
+}
+
+func fillMemrayDir(root *os.Root, name string, src string, uid int) error {
+	dir, err := root.OpenRoot(name)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	if err := checkNewDir(dir); err != nil {
+		return err
+	}
+	if err := file.CopyDir(src, dir); err != nil {
+		return err
+	}
+	return chownMemrayDir(dir, uid)
+}
+
+// stageRawFile removes the raw file of a previous run from path under root. The returned function
+// removes the raw file that the tracker writes there.
+func stageRawFile(root *os.Root, path string) (undo func() error, err error) {
+	undo = func() error {
+		if err := root.Remove(nameInRoot(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	return undo, undo()
+}
+
+// checkNewDir verifies that dir is the directory that the agent has just created. In a /tmp
+// without the sticky bit, the target can replace it before the agent opens it. The agent would
+// then give another directory of the container to the target's user.
+func checkNewDir(dir *os.Root) error {
+	f, err := dir.Open(".")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(stat.Uid) != os.Geteuid() || info.Mode().Perm() != 0700 {
+		return fmt.Errorf("%s was replaced after its creation", dir.Name())
+	}
+	if _, err := f.Readdirnames(1); err != io.EOF {
+		return fmt.Errorf("%s is not empty after its creation", dir.Name())
+	}
+	return nil
+}
+
+// memrayStage is a file or a directory staged in the target and shared by several PIDs.
+type memrayStage struct {
+	refs int
+	path string
+	root *os.Root
+	undo func() error
+}
+
+// revertMemrayStage reverts the stage for key once: a later call for the same stage does nothing.
+// The caller holds memrayStagesMu.
+func revertMemrayStage(key string, s *memrayStage) {
+	if memrayStages[key] != s {
+		return
+	}
+	delete(memrayStages, key)
+	if err := s.undo(); err != nil {
+		log.WarningLogLn(fmt.Sprintf("could not clean up %s in the target (it may remain staged): %s", s.path, err))
+	}
+	_ = s.root.Close()
+}
+
+// closeMemrayStages reverts all stages and makes new ones fail. On SIGTERM, the agent exits right
+// after CleanUp, so the deferred releases do not run and nobody would revert a new stage.
+func closeMemrayStages() {
+	memrayStagesMu.Lock()
+	defer memrayStagesMu.Unlock()
+	memrayStagesClosed = true
+	for key, s := range memrayStages {
+		revertMemrayStage(key, s)
+	}
+}
+
+// Multiple PIDs from the same container share a mount namespace, so path under each PID's root is
+// the same physical file. The stages are ref-counted by key: the first caller stages the files,
+// subsequent callers increment the counter, and the last release reverts the staging. The revert
+// goes through the root that the first caller opened, which stays valid after that PID exits.
+var (
+	memrayStagesMu     sync.Mutex
+	memrayStages       = map[string]*memrayStage{}
+	memrayStagesClosed bool
+)
+
+// acquireMemrayStage returns the path of the stage for key and a function that releases it.
+// It calls stage with path only if no other PID holds the stage.
+func acquireMemrayStage(pid string, key string, path string, stage func(root *os.Root, path string) (func() error, error)) (string, func(), error) {
+	memrayStagesMu.Lock()
+	defer memrayStagesMu.Unlock()
+	if memrayStagesClosed {
+		return "", nil, fmt.Errorf("could not stage %s: the agent is stopping", path)
+	}
+	s := memrayStages[key]
+	if s == nil {
+		root, err := os.OpenRoot(targetRootPath(pid))
+		if err != nil {
+			return "", nil, fmt.Errorf("could not open target root: %w", err)
+		}
+		undo, err := stage(root, path)
+		if err != nil {
+			_ = root.Close()
+			return "", nil, fmt.Errorf("could not stage %s under %s: %w", path, root.Name(), err)
+		}
+		s = &memrayStage{path: path, root: root, undo: undo}
+		memrayStages[key] = s
+	}
+	s.refs++
+
+	return s.path, func() {
+		memrayStagesMu.Lock()
+		defer memrayStagesMu.Unlock()
+		s.refs--
+		if s.refs == 0 {
+			revertMemrayStage(key, s)
+		}
+	}, nil
+}
+
+// locateMemrayLib returns the path of _inject.abi3.so in the agent's memray installation.
+// Exposed as a package-level var so tests can run without memray.
+var locateMemrayLib = func() (string, error) {
 	out, err := exec.Command("python3", "-c",
 		"import memray, pathlib\n"+
 			"print(pathlib.Path(memray.__file__).parent / '_inject.abi3.so')").Output()
 	if err != nil {
-		return nil, fmt.Errorf("could not locate memray inject library: %w", err)
+		return "", fmt.Errorf("could not locate memray inject library: %w", err)
 	}
 	libSrc := strings.TrimSpace(string(out))
 	if libSrc == "" {
-		return nil, fmt.Errorf("could not locate memray inject library: empty output")
+		return "", fmt.Errorf("could not locate memray inject library: empty output")
 	}
-	libDst := fmt.Sprintf(procRootPath, pid, libSrc)
+	return libSrc, nil
+}
 
-	// Version-matched memray package source and target staging directory.
-	pkgSrc := fmt.Sprintf("/opt/memray/%s", pyVersion)
-	pkgDst := fmt.Sprintf(procRootPath, pid, memrayStagingDir)
-
-	if err := os.MkdirAll(filepath.Dir(libDst), 0755); err != nil {
-		return nil, fmt.Errorf("could not create directory for %s: %w", libDst, err)
+// stageMemrayPackage stages the version-matched memray package and _inject.abi3.so into the
+// target container's filesystem. The full package is copied to a new directory in /tmp, which
+// the patched payload adds to sys.path, and _inject.abi3.so is placed at its agent-install path
+// so gdb's dlopen() can find it. Returns the package directory and a cleanup function.
+//
+// PIDs share the package directory only if they have the same Python version and the same user,
+// because the directory is closed to other users.
+var stageMemrayPackage = func(pid string) (string, func(), error) {
+	// Detect target Python version to select the correct memray build.
+	pyVersion, err := detectTargetPythonVersion(pid)
+	if err != nil {
+		return "", nil, fmt.Errorf("could not detect target Python version for memray staging: %w", err)
 	}
-
+	uid, err := targetUID(pid)
+	if err != nil {
+		return "", nil, fmt.Errorf("could not detect target user for memray staging: %w", err)
+	}
+	libSrc, err := locateMemrayLib()
+	if err != nil {
+		return "", nil, err
+	}
 	libData, err := os.ReadFile(libSrc)
 	if err != nil {
-		return nil, fmt.Errorf("could not read %s: %w", libSrc, err)
+		return "", nil, fmt.Errorf("could not read %s: %w", libSrc, err)
 	}
 
-	stageMemrayPackageMu.Lock()
-	if stageMemrayPackageRefs[libSrc] == 0 {
-		// First reference: stage inject library and memray package.
-		oldData, _ := os.ReadFile(libDst)
-		stageMemrayPackageHadOrig[libSrc] = oldData != nil
-		stageMemrayPackageOriginals[libSrc] = oldData
-		if err := os.WriteFile(libDst, libData, 0755); err != nil {
-			stageMemrayPackageMu.Unlock()
-			return nil, fmt.Errorf("could not stage %s to %s: %w", libSrc, libDst, err)
-		}
-		// Stage full memray package for import.
-		if err := copyDir(pkgSrc, pkgDst); err != nil {
-			// Rollback: remove the already-staged inject library.
-			if stageMemrayPackageHadOrig[libSrc] {
-				_ = os.WriteFile(libDst, stageMemrayPackageOriginals[libSrc], 0755)
-			} else {
-				_ = os.Remove(libDst)
-			}
-			stageMemrayPackageMu.Unlock()
-			return nil, fmt.Errorf("could not stage memray package from %s to %s: %w", pkgSrc, pkgDst, err)
-		}
+	_, releaseLib, err := acquireMemrayStage(pid, libSrc, libSrc, func(root *os.Root, path string) (func() error, error) {
+		return stageMemrayLib(root, path, bytes.NewReader(libData))
+	})
+	if err != nil {
+		return "", nil, err
 	}
-	stageMemrayPackageRefs[libSrc]++
-	stageMemrayPackagePIDs[libSrc] = append(stageMemrayPackagePIDs[libSrc], pid)
-	stageMemrayPackageMu.Unlock()
+	dirKey := fmt.Sprintf("%s uid %d", pyVersion, uid)
+	dir, releaseDir, err := acquireMemrayStage(pid, dirKey, memrayStagingPrefix+rand.Text(), func(root *os.Root, path string) (func() error, error) {
+		return stageMemrayDir(root, path, filepath.Join(memrayPackagesDir, pyVersion), uid)
+	})
+	if err != nil {
+		releaseLib()
+		return "", nil, err
+	}
 
-	return func() {
-		stageMemrayPackageMu.Lock()
-		defer stageMemrayPackageMu.Unlock()
-		stageMemrayPackageRefs[libSrc]--
-		if stageMemrayPackageRefs[libSrc] == 0 {
-			// Try each known PID's /proc path until one succeeds.
-			restored := false
-			for _, p := range stageMemrayPackagePIDs[libSrc] {
-				// Remove staged memray package directory.
-				stagingPath := fmt.Sprintf(procRootPath, p, memrayStagingDir)
-				_ = os.RemoveAll(stagingPath)
-
-				// Restore or remove _inject.abi3.so.
-				dst := fmt.Sprintf(procRootPath, p, libSrc)
-				var restoreErr error
-				if stageMemrayPackageHadOrig[libSrc] {
-					restoreErr = os.WriteFile(dst, stageMemrayPackageOriginals[libSrc], 0755)
-				} else {
-					restoreErr = os.Remove(dst)
-				}
-				if restoreErr == nil {
-					restored = true
-					break
-				}
-			}
-			if !restored {
-				log.WarningLogLn(fmt.Sprintf("could not restore memray inject library %s: all PID paths exhausted (library may remain staged)", libSrc))
-			}
-			delete(stageMemrayPackageRefs, libSrc)
-			delete(stageMemrayPackageOriginals, libSrc)
-			delete(stageMemrayPackageHadOrig, libSrc)
-			delete(stageMemrayPackagePIDs, libSrc)
-		}
+	return dir, func() {
+		releaseDir()
+		releaseLib()
 	}, nil
 }
 
@@ -207,16 +397,46 @@ var pidExists = func(pid string) bool {
 	return !os.IsNotExist(err)
 }
 
-// rawFileInTargetPath returns the path to the raw file inside the target's mount namespace.
-// Exposed as a package-level var so tests can override it.
-var rawFileInTargetPath = func(pid string, rawFileName string) string {
-	return fmt.Sprintf(procRootPath, pid, rawFileName)
+// openRegularInTarget opens an existing regular file under the target's root for reading.
+// A symbolic link in place of the file is an error: os.Root follows links that stay inside the
+// root, even with O_NOFOLLOW. O_NONBLOCK keeps the open from hanging if the file is swapped for
+// a FIFO after the check.
+func openRegularInTarget(pid string, path string) (*os.File, error) {
+	root, err := os.OpenRoot(targetRootPath(pid))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	want, err := root.Lstat(nameInRoot(path))
+	if err != nil {
+		return nil, err
+	}
+	if !want.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s under %s is not a regular file (%s)", path, root.Name(), want.Mode())
+	}
+	f, err := root.OpenFile(nameInRoot(path), os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	got, err := f.Stat()
+	if err == nil && !os.SameFile(want, got) {
+		err = fmt.Errorf("%s under %s changed while it was opened", path, root.Name())
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
-// checkRawFileExists verifies the raw file exists. Exposed as a package-level var so tests
-// can override it without requiring /proc filesystem access.
-var checkRawFileExists = func(path string) (os.FileInfo, error) {
-	return os.Stat(path)
+// checkRawFile verifies that the raw file exists in the target and is a regular file. Exposed as
+// a package-level var so tests can override it without requiring /proc filesystem access.
+var checkRawFile = func(pid string, rawFileName string) error {
+	f, err := openRegularInTarget(pid, rawFileName)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 // MemrayProfiler profiles Python processes using Memray memory profiler.
@@ -316,7 +536,7 @@ func (p *memrayManager) invoke(job *job.ProfilingJob, pid string) (error, time.D
 
 	// Stage the memray package and _inject.abi3.so into the target container's filesystem.
 	// Staging is required for profiling — without it, gdb injection and import memray will fail.
-	cleanup, err := stageMemrayPackage(pid)
+	stagingDir, cleanup, err := stageMemrayPackage(pid)
 	if err != nil {
 		// The PID may have exited between discovery and staging — if the process is gone,
 		// skip it rather than failing the entire profiling run.
@@ -333,11 +553,18 @@ func (p *memrayManager) invoke(job *job.ProfilingJob, pid string) (error, time.D
 
 	// The tracker (--aggregate) writes the raw file to its own /tmp (target's mount namespace).
 	// Clean both locations before running to avoid "file exists" errors from prior runs.
-	rawFileInTarget := rawFileInTargetPath(pid, rawFileName)
 	_ = file.Remove(rawFileName)
-	_ = file.Remove(rawFileInTarget)
+	_, removeRawFile, err := acquireMemrayStage(pid, rawFileName, rawFileName, stageRawFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			log.WarningLogLn(fmt.Sprintf("PID %s no longer exists, skipping: %s", pid, err))
+			return nil, time.Since(start)
+		}
+		return errors.Wrapf(err, "could not remove previous raw file for PID %s", pid), time.Since(start)
+	}
+	defer removeRawFile()
 
-	cmd := memrayCommand(p.commander, job, pid, rawFileName)
+	cmd := memrayCommand(p.commander, job, pid, rawFileName, stagingDir)
 	cmd.Stdout = &out
 	cmd.Stderr = &stderr
 	err = cmd.Run()
@@ -371,9 +598,12 @@ func (p *memrayManager) invoke(job *job.ProfilingJob, pid string) (error, time.D
 
 	// Verify the tracker actually produced a raw file before attempting report generation.
 	// The tracker may have crashed or the target process may have exited mid-profile.
-	if _, err := checkRawFileExists(rawFileInTarget); err != nil {
-		log.WarningLogLn(fmt.Sprintf("raw file not found for PID %s at %s after profiling interval (target may have exited): %s", pid, rawFileInTarget, err))
-		return nil, time.Since(start)
+	if err := checkRawFile(pid, rawFileName); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			log.WarningLogLn(fmt.Sprintf("raw file %s not found for PID %s after profiling interval (target may have exited): %s", rawFileName, pid, err))
+			return nil, time.Since(start)
+		}
+		return errors.Wrapf(err, "could not open raw file for PID %s", pid), time.Since(start)
 	}
 
 	// The raw file was written by the target's native memray tracker into the target's /tmp.
@@ -384,10 +614,8 @@ func (p *memrayManager) invoke(job *job.ProfilingJob, pid string) (error, time.D
 	err = handleReport(p.commander, job, pid, rawFileName, resultFileName)
 	if err != nil {
 		log.ErrorLogLn(fmt.Sprintf("could not generate report (PID: %s): %s", pid, err.Error()))
-		_ = os.Remove(rawFileInTarget)
 		return err, time.Since(start)
 	}
-	_ = file.Remove(rawFileInTarget)
 
 	return p.publisher.Do(job.Compressor, resultFileName, job.OutputType), time.Since(start)
 }
@@ -395,8 +623,20 @@ func (p *memrayManager) invoke(job *job.ProfilingJob, pid string) (error, time.D
 // copyRawFileFromTarget copies the raw profiling data from the target's filesystem
 // (via /proc/<pid>/root/...) to a local path in the agent container.
 // Exposed as a package-level var so tests can override it.
-var copyRawFileFromTarget = func(src, dst string) error {
-	_, err := file.Copy(src, dst)
+var copyRawFileFromTarget = func(pid, src, dst string) error {
+	in, err := openRegularInTarget(pid, src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
+	}
 	return err
 }
 
@@ -406,9 +646,8 @@ var copyRawFileFromTarget = func(src, dst string) error {
 // Exposed as a package-level var so tests can override it.
 var handleReport = func(commander executil.Commander, job *job.ProfilingJob, pid string, rawFileName string, resultFileName string) error {
 	// Copy raw file from target's filesystem to agent's local /tmp.
-	rawFileInTarget := rawFileInTargetPath(pid, rawFileName)
 	localRawFile := rawFileName + ".local"
-	if err := copyRawFileFromTarget(rawFileInTarget, localRawFile); err != nil {
+	if err := copyRawFileFromTarget(pid, rawFileName, localRawFile); err != nil {
 		return err
 	}
 	defer func(f string) {
@@ -453,6 +692,7 @@ var handleReport = func(commander executil.Commander, job *job.ProfilingJob, pid
 }
 
 func (p *MemrayProfiler) CleanUp(*job.ProfilingJob) error {
+	closeMemrayStages()
 	file.RemoveAll(common.TmpDir(), config.ProfilingPrefix)
 
 	return nil
