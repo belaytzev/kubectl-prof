@@ -2,10 +2,8 @@
 name: Code Verify
 
 on:
-  push:
-    branches-ignore: [main, bugfix/GH-19-krew-not-working ]
   pull_request:
-    branches: ['*']
+    branches: ['main']
 
 jobs:
 
@@ -17,7 +15,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v4
         with:
-          go-version: '1.25.2'
+          go-version: '1.26.2'
 
       - name: Build
         run: go build -v ./...

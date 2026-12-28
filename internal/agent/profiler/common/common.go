@@ -50,7 +50,6 @@ var toolExtensionMap = map[api.ProfilingTool]map[api.OutputType]string{
 	},
 	api.Memray: {
 		api.Summary: ".txt",
-		api.Tree:    ".txt",
 	},
 	api.Pyspy: {
 		api.SpeedScope: ".json",
@@ -91,6 +90,13 @@ var toolExtensionMap = map[api.ProfilingTool]map[api.OutputType]string{
 	api.DotnetDump: {
 		api.Dump: ".dmp",
 	},
+	api.GoPprof: {
+		api.Raw:           ".pb.gz",
+		api.Pprof:         ".pb.gz",
+		api.HeapDump:      ".out",
+		api.AllocsDump:    ".out",
+		api.GoroutineDump: ".pb.gz",
+	},
 }
 
 // toolDefaultExtensionMap maps profiling tools to their default file extensions.
@@ -110,6 +116,7 @@ var toolDefaultExtensionMap = map[api.ProfilingTool]string{
 	api.DotnetGcdump:   ".gcdump",
 	api.DotnetCounters: ".json",
 	api.DotnetDump:     ".dmp",
+	api.GoPprof:        ".pb.gz",
 }
 
 // GetFileExtension returns the file extension for a given profiling tool and output type.

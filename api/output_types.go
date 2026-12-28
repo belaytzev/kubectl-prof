@@ -1,8 +1,8 @@
 package api
 
 import (
-	jsoniter "github.com/json-iterator/go"
-	"github.com/samber/lo"
+	"encoding/json"
+	"slices"
 )
 
 // OutputType represents the format of the profiling output.
@@ -28,6 +28,8 @@ const (
 	Gcdump        OutputType = "gcdump"          // Gcdump represents a GC heap dump for .NET applications captured by dotnet-gcdump.
 	Counters      OutputType = "counters"        // Counters represents performance counter metrics collected by dotnet-counters.
 	Dump          OutputType = "dump"            // Dump represents a full memory dump for .NET applications captured by dotnet-dump.
+	GoroutineDump OutputType = "goroutinedump"   // GoroutineDump represents a goroutine dump for Go applications via net/http/pprof.
+	AllocsDump    OutputType = "allocsdump"      // AllocsDump represents an allocation profile for Go applications via net/http/pprof /allocs endpoint.
 )
 
 // GetOutputTypesByProfilingTool maps each ProfilingTool to its supported output types.
@@ -39,7 +41,7 @@ var GetOutputTypesByProfilingTool = map[ProfilingTool][]OutputType{
 	Bpf:            {FlameGraph, Raw},
 	Btf:            {FlameGraph, Raw},
 	Perf:           {FlameGraph, Raw},
-	Memray:         {FlameGraph, Summary, Tree},
+	Memray:         {FlameGraph, Summary},
 	Rbspy:          {FlameGraph, SpeedScope, Callgrind, Summary, SummaryByLine},
 	CargoFlame:     {FlameGraph},
 	NodeDummy:      {HeapSnapshot, HeapDump},
@@ -48,12 +50,13 @@ var GetOutputTypesByProfilingTool = map[ProfilingTool][]OutputType{
 	DotnetGcdump:   {Gcdump},
 	DotnetCounters: {Counters},
 	DotnetDump:     {Dump},
+	GoPprof:        {Raw, Pprof, HeapDump, AllocsDump, GoroutineDump},
 	FakeTool:       {FlameGraph},
 }
 
 // AvailableOutputTypesString returns a JSON string representation of all output types by profiling tool.
 func AvailableOutputTypesString() string {
-	out, _ := jsoniter.Marshal(GetOutputTypesByProfilingTool)
+	out, _ := json.Marshal(GetOutputTypesByProfilingTool)
 	return string(out)
 }
 
@@ -78,6 +81,8 @@ var (
 		Gcdump,
 		Counters,
 		Dump,
+		GoroutineDump,
+		AllocsDump,
 	}
 )
 
@@ -89,16 +94,11 @@ func AvailableOutputTypes() []OutputType {
 // IsSupportedOutputType checks if the given output type string is a supported output type.
 // It returns true if the output type is in the list of available output types.
 func IsSupportedOutputType(outputType string) bool {
-	return lo.Contains(AvailableOutputTypes(), OutputType(outputType))
+	return slices.Contains(AvailableOutputTypes(), OutputType(outputType))
 }
 
 // IsValidOutputType checks if the given OutputType is valid for the specified ProfilingTool.
 // It returns true if the output type is supported by the profiling tool.
 func IsValidOutputType(OutputType OutputType, profilingTool ProfilingTool) bool {
-	for _, current := range GetOutputTypesByProfilingTool[profilingTool] {
-		if OutputType == current {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(GetOutputTypesByProfilingTool[profilingTool], OutputType)
 }

@@ -13,6 +13,7 @@
 ✨ **Key Features:**
 - 🎯 **Zero modification** - Profile running pods without any changes to your deployment
 - 🌐 **Multi-language support** - Java, Go, Python, Ruby, Node.js, Rust, Clang/Clang++, PHP, **.NET**
+- ☕ **Non-root JVM support** - Seamless profiling of non-root Java applications using async-profiler
 - 📊 **Multiple output formats** - FlameGraphs, JFR, SpeedScope, thread dumps, heap dumps, GC dumps, memory dumps, and more
 - ⚡ **Low overhead** - Minimal impact on running applications
 - 🔄 **Continuous profiling** - Support for both discrete and continuous profiling modes
@@ -25,16 +26,16 @@
 - [Quick Start](#-quick-start)
 - [Installation](#-installation)
 - [Usage](#-usage)
-  - [Java Profiling](#-java-profiling)
-  - [Python Profiling](#-python-profiling)
-  - [Go Profiling](#-go-profiling)
-  - [Node.js Profiling](#-nodejs-profiling)
-  - [Ruby Profiling](#-ruby-profiling)
-  - [Rust Profiling](#-rust-profiling)
-  - [Clang/Clang++ Profiling](#-clangclang-profiling)
-  - [PHP Profiling](#-php-profiling)
-  - [.NET Profiling](#-net-profiling)
-  - [Advanced Usage](#-advanced-usage)
+    - [Java Profiling](#-java-profiling)
+    - [Python Profiling](#-python-profiling)
+    - [Go Profiling](#-go-profiling)
+    - [Node.js Profiling](#-nodejs-profiling)
+    - [Ruby Profiling](#-ruby-profiling)
+    - [Rust Profiling](#-rust-profiling)
+    - [Clang/Clang++ Profiling](#-clangclang-profiling)
+    - [PHP Profiling](#-php-profiling)
+    - [.NET Profiling](#-net-profiling)
+    - [Advanced Usage](#-advanced-usage)
 - [How It Works](#-how-it-works)
 - [Building from Source](#-building-from-source)
 - [Contributing](#-contributing)
@@ -46,9 +47,9 @@
 
 | Language | Status | Tools Available                                       |
 |----------|--------|-------------------------------------------------------|
-| ☕ **Java** (JVM) | ✅ Fully Supported | async-profiler, jcmd                                  |
-| 🐹 **Go** | ✅ Fully Supported | eBPF profiling                                        |
-| 🐍 **Python** | ✅ Fully Supported | py-spy                                          |
+| ☕ **Java** (JVM) | ✅ Fully Supported | async-profiler (including non-root JVMs), jcmd                                  |
+| 🐹 **Go** | ✅ Fully Supported | eBPF profiling, pprof                                 |
+| 🐍 **Python** | ✅ Fully Supported | py-spy, memray                                  |
 | 💎 **Ruby** | ✅ Fully Supported | rbspy                                                 |
 | 📗 **Node.js** | ✅ Fully Supported | eBPF profiling, perf                                  |
 | 🦀 **Rust** | ✅ Fully Supported | cargo-flamegraph                                      |
@@ -71,15 +72,15 @@ For eBPF profiling (Go, Node.js, Clang/Clang++), two tools are available:
 - **Compatibility:** Works on most systems with kernel headers installed
 
 #### BTF - CO-RE eBPF profiler (NEW - Experimental)
-- **Requirements:** 
-  - Linux kernel 5.2+ with BTF enabled (check `/sys/kernel/btf/vmlinux`)
-  - BPF CPU v2 support (kernel 5.2+)
+- **Requirements:**
+    - Linux kernel 5.2+ with BTF enabled (check `/sys/kernel/btf/vmlinux`)
+    - BPF CPU v2 support (kernel 5.2+)
 - **Usage:** Add `--tool btf` flag to your command
 - **Benefits:**
-  - ✅ No kernel headers required - works on DigitalOcean and other cloud providers without kheaders
-  - ✅ Uses [CO-RE](https://nakryiko.com/posts/bpf-core-reference-guide/) (Compile Once - Run Everywhere) technology
-  - ✅ Portable across different kernel versions without recompilation
-  - ✅ Smaller Docker image size
+    - ✅ No kernel headers required - works on DigitalOcean and other cloud providers without kheaders
+    - ✅ Uses [CO-RE](https://nakryiko.com/posts/bpf-core-reference-guide/) (Compile Once - Run Everywhere) technology
+    - ✅ Portable across different kernel versions without recompilation
+    - ✅ Smaller Docker image size
 - **Note:** Most modern distributions (Ubuntu 20.04+, RHEL 8+, etc.) include BTF by default and meet the kernel requirements
 
 **Example using BTF:**
@@ -142,6 +143,16 @@ kubectl prof mypod -t 1m -l java -o flamegraph --alpine
 ```
 
 > ⚠️ **Note:** The `--alpine` flag is only required for Java applications.
+
+#### Non-Root JVM Profiling
+
+`kubectl-prof` supports profiling Java applications running as non-root users (e.g. pods configured with `runAsNonRoot: true`, distroless images, or custom non-root UIDs) using `async-profiler`.
+
+The agent leverages `async-profiler`'s `fdtransfer` mechanism and stages the profiler library directly into the container's filesystem, enabling profiling without requiring root privileges in the target container:
+
+```shell
+kubectl prof my-non-root-pod -t 1m -l java -o flamegraph
+```
 
 #### JFR Output Generation
 
@@ -257,42 +268,222 @@ Generate a [SpeedScope](https://www.speedscope.app/) compatible file:
 kubectl prof mypod -t 1m -l python -o speedscope --local-path=/tmp
 ```
 
-[//]: # (#### Memory Profiling with Memray)
+#### Memory Profiling with Memray
 
-[//]: # ()
-[//]: # (Profile memory allocations using [memray]&#40;https://github.com/bloomberg/memray&#41;:)
+[Memray](https://github.com/bloomberg/memray) is a memory profiler for Python that tracks every allocation and deallocation made by your code. Unlike py-spy (which profiles CPU usage), memray reveals where your application allocates memory, helping you find memory leaks, reduce peak memory usage, and understand allocation patterns.
 
-[//]: # ()
-[//]: # (> **Note:** memray uses `nsenter` to enter the target container's namespaces, which requires `SYS_ADMIN` in addition to `SYS_PTRACE`. Both capabilities are included automatically when `--tool memray` is used &#40;no extra flags needed&#41;.)
+Memray attaches to running Python processes via GDB injection -- your application keeps running with zero downtime. No restart, no code changes, no instrumentation required.
 
-[//]: # ()
-[//]: # (```shell)
+> **Note:** You must specify `--tool memray` explicitly. The default Python profiling tool remains py-spy.
 
-[//]: # (# Memory flamegraph &#40;HTML&#41;)
+**Requirements:**
+- **Capabilities:** `SYS_PTRACE` and `SYS_ADMIN` are required (for ptrace-based attach and nsenter into the target container's namespaces). Both are added automatically when `--tool memray` is used -- no extra flags needed.
+- **Python versions:** 3.10, 3.11, 3.12, 3.13 (glibc-based images only)
+- **Not supported:** Alpine/musl-based target containers, statically-linked Python builds
 
-[//]: # (kubectl prof mypod -t 1m -l python --tool memray -o flamegraph --local-path=/tmp)
+**Output types:**
 
-[//]: # ()
-[//]: # (# Memory allocation summary &#40;text&#41;)
+| Output | Flag | Format | Description |
+|--------|------|--------|-------------|
+| Memory flamegraph | `-o flamegraph` | HTML | Interactive flamegraph showing allocation call stacks and sizes |
+| Allocation summary | `-o summary` | Text | Tabular summary of the largest allocators by function |
 
-[//]: # (kubectl prof mypod -t 1m -l python --tool memray -o summary --local-path=/tmp)
+**Memory flamegraph (HTML):**
 
-[//]: # ()
-[//]: # (# Memory allocation tree &#40;text&#41;)
+```shell
+kubectl prof mypod -t 1m -l python --tool memray -o flamegraph --local-path=/tmp
+```
 
-[//]: # (kubectl prof mypod -t 1m -l python --tool memray -o tree --local-path=/tmp)
+The output is a self-contained HTML file you can open in any browser. Wider frames indicate functions responsible for more memory allocations.
 
-[//]: # (```)
+**Allocation summary (text):**
+
+```shell
+kubectl prof mypod -t 1m -l python --tool memray -o summary --local-path=/tmp
+```
+
+The output is a text file listing the top allocators by total bytes allocated.
+
+**Long profiling sessions and the heartbeat interval:**
+
+When profiling for longer durations (e.g. 5-10 minutes), network proxies or load balancers in front of your Kubernetes API server may terminate idle connections. Memray emits periodic heartbeat events to keep the log stream alive. The default interval is 30 seconds. You can adjust it with `--heartbeat-interval`:
+
+```shell
+kubectl prof mypod -t 10m -l python --tool memray -o flamegraph --heartbeat-interval=15s
+```
+
+**Targeting a specific process:**
+
+If your pod runs multiple Python processes, use `--pid` or `--pgrep` to target a specific one:
+
+```shell
+kubectl prof mypod -t 2m -l python --tool memray -o flamegraph --pid 1234
+kubectl prof mypod -t 2m -l python --tool memray -o flamegraph --pgrep my-worker
+```
 
 ---
 
 ### 🐹 Go Profiling
 
-Profile a Go application for 1 minute:
+---
+
+#### pprof Profiling (no privileges required) — recommended
+
+If your Go application exposes the standard [`net/http/pprof`](https://pkg.go.dev/net/http/pprof) endpoint, you can profile it directly **without eBPF or any elevated privileges** (`HostPID`, `SYS_ADMIN`, or privileged containers are not needed):
+
+> 💡 **How it works:** The agent pod connects to the target pod's `net/http/pprof` HTTP endpoint over the network, downloads the binary profile (`.pb.gz`) and delivers it to your machine. No kernel-level access is required. **Visualization is done locally** with `go tool pprof`.
+
+##### CPU profiling
+
+```shell
+# CPU profile — raw protobuf (.pb.gz), default
+kubectl prof mypod -t 30s -l go --tool pprof
+
+# Same result, explicit flag (-o raw and -o pprof are aliases)
+kubectl prof mypod -t 30s -l go --tool pprof -o raw
+kubectl prof mypod -t 30s -l go --tool pprof -o pprof
+
+# Custom pprof port (default: 6060)
+kubectl prof mypod -t 30s -l go --tool pprof --pprof-port 8080
+```
+
+Open the result locally — the `-http=:` flag starts a browser UI with all views (flamegraph, graph, top, source…):
+
+```shell
+go tool pprof -http=: golang-deployment-86f57ddb4-h9fvz-agent-raw-pprof-1-2026-04-21T08_48_33Z.pb.gz
+```
+
+Or use the interactive CLI shell:
+
+```shell
+go tool pprof cpu.pb.gz
+# then inside the pprof shell:
+(pprof) top
+(pprof) list MyFunc  # annotated source
+```
+
+##### Memory heap dump
+
+Capture a snapshot of the heap allocations from `/debug/pprof/heap`:
+
+```shell
+kubectl prof mypod -l go --tool pprof -o heapdump
+```
+
+```shell
+go tool pprof -http=: golang-deployment-86f57ddb4-h9fvz-agent-heapdump-pprof-1-2026-04-21T08_48_33Z.out
+```
+
+##### Allocation profile
+
+Capture the cumulative allocation profile from `/debug/pprof/allocs` (all allocations since the process started, not just live objects):
+
+```shell
+kubectl prof mypod -l go --tool pprof -o allocsdump
+```
+
+```shell
+go tool pprof -http=: golang-deployment-86f57ddb4-h9fvz-agent-allocsdump-pprof-1-2026-04-21T08_48_33Z.out
+```
+
+> 💡 **Heap vs Allocs:** `/heap` shows only *live* objects (useful for finding memory leaks), while `/allocs` shows *all objects ever allocated* (useful for finding allocation hot-spots and GC pressure).
+
+##### Goroutine dump
+
+Capture the current state of all goroutines from `/debug/pprof/goroutine`:
+
+```shell
+kubectl prof mypod -l go --tool pprof -o goroutinedump
+```
+
+```shell
+go tool pprof -http=: golang-deployment-86f57ddb4-h9fvz-agent-goroutinedump-pprof-1-2026-04-21T08_48_33Z.pb.gz
+```
+
+**Available output formats (pprof):**
+
+| Format | Flag | Extension | Endpoint | Notes |
+|--------|------|-----------|----------|-------|
+| Raw protobuf | `-o raw` | `.pb.gz` | `/debug/pprof/profile` | default |
+| Pprof (alias) | `-o pprof` | `.pb.gz` | `/debug/pprof/profile` | same as raw |
+| Heap dump | `-o heapdump` | `.out` | `/debug/pprof/heap` | |
+| Allocs dump | `-o allocsdump` | `.out` | `/debug/pprof/allocs` | |
+| Goroutine dump | `-o goroutinedump` | `.pb.gz` | `/debug/pprof/goroutine` | |
+
+> 💡 **Visualize locally with a single command:** open the downloaded `.pb.gz` file in your browser with all visualization options (flamegraph, top, source, graph…):
+> ```shell
+> go tool pprof -http=: golang-deployment-86f57ddb4-h9fvz-agent-raw-pprof-1-2026-04-21T08_48_33Z.pb.gz
+> ```
+> This starts a local HTTP server and opens the browser automatically. Navigate to **View → Flame Graph** for an interactive flamegraph.
+
+---
+
+##### Cross-namespace profiling and NetworkPolicy
+
+The pprof profiler does not require any kernel privileges, but it **does require network connectivity** between the agent pod and the target pod. When both pods run in **different namespaces** (e.g. the target app in `my-app` and the profiling agent in `profiling`), any default-deny `NetworkPolicy` will block the connection.
+
+Apply a `NetworkPolicy` in the **target application's namespace** to allow ingress from the profiling namespace:
+
+```yaml
+# Allow ingress on the pprof port from the profiling namespace
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-pprof-from-profiling
+  namespace: my-app          # namespace where the target pod runs
+spec:
+  podSelector: {}            # applies to all pods in the namespace
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: profiling   # the profiling agent namespace
+      ports:
+        - protocol: TCP
+          port: 6060         # default pprof port (adjust if using --pprof-port)
+```
+
+If you want to restrict it to specific pods in the target namespace:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-pprof-from-profiling
+  namespace: my-app
+spec:
+  podSelector:
+    matchLabels:
+      app: my-go-service     # only allow profiling of pods with this label
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: profiling
+      ports:
+        - protocol: TCP
+          port: 6060
+```
+
+> ⚠️ **Note:** The namespace label `kubernetes.io/metadata.name` is set automatically by Kubernetes 1.21+. For older clusters, add the label manually: `kubectl label namespace profiling kubernetes.io/metadata.name=profiling`.
+
+---
+
+#### eBPF Profiling (default — requires privileges)
+
+Profile a Go application for 1 minute using eBPF (requires `SYS_ADMIN` or a privileged pod):
 
 ```shell
 kubectl prof mypod -t 1m -l go -o flamegraph
 ```
+
+**Output formats (eBPF):**
+- `flamegraph` - FlameGraph visualization (SVG)
+- `raw` - Collapsed stack traces (`.txt`)
 
 ---
 
@@ -747,16 +938,16 @@ Download pre-built binaries from the [releases page](https://github.com/josepdcs
 #### Linux x86_64
 
 ```shell
-wget https://github.com/josepdcs/kubectl-prof/releases/download/2.0.0/kubectl-prof_2.0.0_linux_amd64.tar.gz
-tar xvfz kubectl-prof_2.0.0_linux_amd64.tar.gz
+wget https://github.com/josepdcs/kubectl-prof/releases/download/2.3.0/kubectl-prof_2.3.0_linux_amd64.tar.gz
+tar xvfz kubectl-prof_2.3.0_linux_amd64.tar.gz
 sudo install kubectl-prof /usr/local/bin/
 ```
 
 #### macOS
 
 ```shell
-wget https://github.com/josepdcs/kubectl-prof/releases/download/2.0.0/kubectl-prof_2.0.0_darwin_amd64.tar.gz
-tar xvfz kubectl-prof_2.0.0_darwin_amd64.tar.gz
+wget https://github.com/josepdcs/kubectl-prof/releases/download/2.3.0/kubectl-prof_2.3.0_darwin_amd64.tar.gz
+tar xvfz kubectl-prof_2.3.0_darwin_amd64.tar.gz
 sudo install kubectl-prof /usr/local/bin/
 ```
 
@@ -768,7 +959,7 @@ Download the Windows binary from the [releases page](https://github.com/josepdcs
 
 ### Prerequisites
 
-- Go 1.25 or higher
+- Go 1.26 or higher
 - Make
 - Docker (for building agent containers)
 
@@ -826,32 +1017,70 @@ make build-docker-agents
 - SpeedScope: `-o speedscope`
 - Raw output: `-o raw`
 
-[//]: # (**[memray]&#40;https://github.com/bloomberg/memray&#41;** - Python memory profiler &#40;`--tool memray`&#41;)
+**[memray](https://github.com/bloomberg/memray)** - Python memory profiler (`--tool memray`)
+- Memory flamegraph (HTML): `-o flamegraph`
+- Allocation summary (text): `-o summary`
+- Attaches to running processes via GDB injection (zero downtime)
+- Requires `SYS_PTRACE` + `SYS_ADMIN` capabilities (added automatically)
+- Supported target Python versions: 3.10, 3.11, 3.12, 3.13 (glibc-based only)
 
-[//]: # (- Memory flamegraph &#40;HTML&#41;: `-o flamegraph`)
-
-[//]: # (- Allocation summary &#40;text&#41;: `-o summary`)
-
-[//]: # (- Allocation tree &#40;text&#41;: `-o tree`)
 
 #### 🐹 Go
 
-**eBPF Profiling** - Two options available:
+**[pprof](https://pkg.go.dev/net/http/pprof)** - Native Go HTTP profiling (no privileges required)
+- Connects directly to the application's `net/http/pprof` endpoint over HTTP
+- **No `HostPID`, `SYS_ADMIN`, or privileged access** — only needs network connectivity to the target pod
+- The binary profile (`.pb.gz`) is delivered to your machine; **visualization is done locally** with `go tool pprof`
+- Cross-namespace use requires a `NetworkPolicy` allowing ingress on the pprof port from the profiling namespace
+- Usage: `--tool pprof`
+- Custom port: `--pprof-port <port>` (default: `6060`)
+
+**Output formats (pprof) — all produce `.pb.gz` compatible with `go tool pprof`:**
+
+| Format | Flag | Endpoint queried | Notes |
+|--------|------|-----------------|-------|
+| Raw protobuf | `-o raw` | `/debug/pprof/profile` | default, CPU profile |
+| Pprof (alias) | `-o pprof` | `/debug/pprof/profile` | same as raw |
+| Heap dump | `-o heapdump` | `/debug/pprof/heap` | memory allocations, `.out` |
+| Allocs dump | `-o allocsdump` | `/debug/pprof/allocs` | cumulative allocations, `.out` |
+| Goroutine dump | `-o goroutinedump` | `/debug/pprof/goroutine` | goroutine state |
+
+> 💡 **Visualize locally with a single command:** open the downloaded `.pb.gz` file in your browser with all visualization options (flamegraph, top, source, graph…):
+> ```shell
+> go tool pprof -http=: golang-deployment-86f57ddb4-h9fvz-agent-raw-pprof-1-2026-04-21T08_48_33Z.pb.gz
+> ```
+> This starts a local HTTP server and opens the browser automatically. Navigate to **View → Flame Graph** for an interactive flamegraph.
+
+Examples:
+```shell
+kubectl prof my-pod -t 30s -l go --tool pprof                          # CPU profile (default)
+kubectl prof my-pod -t 30s -l go --tool pprof -o raw                   # CPU profile, explicit
+kubectl prof my-pod -t 30s -l go --tool pprof -o pprof                 # CPU profile alias
+kubectl prof my-pod       -l go --tool pprof -o heapdump               # heap snapshot (live objects)
+kubectl prof my-pod       -l go --tool pprof -o allocsdump             # cumulative allocation profile
+kubectl prof my-pod       -l go --tool pprof -o goroutinedump          # goroutine dump
+kubectl prof my-pod -t 30s -l go --tool pprof --pprof-port 8080        # custom port
+```
+
+---
+
+**eBPF Profiling** - Two options available (require `SYS_ADMIN` / privileged pod):
 
 1. **BPF (default)** - BCC-based profiler
-   - Uses BCC tools with runtime compilation
-   - Requires kernel headers (`/lib/modules`)
-   - Usage: No `--tool` flag needed (default)
+    - Uses BCC tools with runtime compilation
+    - Requires kernel headers (`/lib/modules`)
+    - Usage: No `--tool` flag needed (default)
 
 2. **BTF** - [CO-RE eBPF profiler](https://nakryiko.com/posts/bpf-core-reference-guide/)
-   - Uses libbpf-tools with CO-RE support
-   - **No kernel headers required** - only needs BTF (available on modern kernels)
-   - Usage: Add `--tool btf` flag
-   - Example: `kubectl prof my-pod -t 1m -l go --tool btf`
+    - Uses libbpf-tools with CO-RE support
+    - **No kernel headers required** - only needs BTF (available on modern kernels)
+    - Usage: Add `--tool btf` flag
+    - Example: `kubectl prof my-pod -t 1m -l go --tool btf`
 
-**Output formats (both tools):**
+**Output formats (eBPF tools):**
 - FlameGraphs: `-o flamegraph` (default)
 - Raw output: `-o raw`
+
 
 #### 🦀 Rust
 
@@ -904,13 +1133,13 @@ Four tools from the [.NET diagnostics suite](https://github.com/dotnet/diagnosti
 **eBPF Profiling** - Two options available (recommended):
 
 1. **BPF (default)** - BCC-based profiler
-   - Requires kernel headers (`/lib/modules`)
-   - Usage: No `--tool` flag needed (default)
+    - Requires kernel headers (`/lib/modules`)
+    - Usage: No `--tool` flag needed (default)
 
 2. **BTF** - [CO-RE eBPF profiler](https://nakryiko.com/posts/bpf-core-reference-guide/)
-   - **No kernel headers required** - only needs BTF
-   - Usage: Add `--tool btf` flag
-   - Example: `kubectl prof my-pod -t 1m -l node --tool btf`
+    - **No kernel headers required** - only needs BTF
+    - Usage: Add `--tool btf` flag
+    - Example: `kubectl prof my-pod -t 1m -l node --tool btf`
 
 **Alternative: [perf](https://perf.wiki.kernel.org/index.php/Main_Page)**
 - Available for fallback if eBPF profiling unavailable
@@ -928,13 +1157,13 @@ Four tools from the [.NET diagnostics suite](https://github.com/dotnet/diagnosti
 **eBPF Profiling** - Two options available (recommended):
 
 1. **BPF (default)** - BCC-based profiler
-   - Requires kernel headers (`/lib/modules`)
-   - Usage: No `--tool` flag needed (default)
+    - Requires kernel headers (`/lib/modules`)
+    - Usage: No `--tool` flag needed (default)
 
 2. **BTF** - [CO-RE eBPF profiler](https://nakryiko.com/posts/bpf-core-reference-guide/)
-   - **No kernel headers required** - only needs BTF
-   - Usage: Add `--tool btf` flag
-   - Example: `kubectl prof my-pod -t 1m -l clang --tool btf`
+    - **No kernel headers required** - only needs BTF
+    - Usage: Add `--tool btf` flag
+    - Example: `kubectl prof my-pod -t 1m -l clang --tool btf`
 
 **Alternative: [perf](https://perf.wiki.kernel.org/index.php/Main_Page)**
 - Available for fallback if eBPF profiling unavailable
