@@ -117,33 +117,18 @@ func withUndoError(err error, undoErr error) error {
 	return fmt.Errorf("%w (undo failed: %s)", err, undoErr)
 }
 
-// writeStagedFile writes data to a new file. Exposed as a package-level var so tests can make
-// the write fail.
-var writeStagedFile = func(f *os.File, data []byte) error {
-	_, err := f.Write(data)
-	return err
+// chownMemrayDir gives dir to the user uid of the target. Exposed as a package-level var so tests
+// can run without root.
+var chownMemrayDir = func(dir *os.Root, uid int) error {
+	return dir.Chown(".", uid, -1)
 }
 
-// createInRoot writes data to a new file under root and removes the file if the write fails.
-func createInRoot(root *os.Root, name string, data []byte) error {
-	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0755)
-	if err != nil {
-		return err
-	}
-	err = writeStagedFile(f, data)
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return withUndoError(err, root.Remove(name))
-	}
-	return nil
-}
-
-// stageMemrayLib puts data at path under root and returns a function that reverts this. It moves
-// an existing file aside and never writes to it, because a process of the target may have it
-// mapped. If the agent is killed before the revert, the original stays next to path as *.orig.
-func stageMemrayLib(root *os.Root, path string, data []byte) (undo func() error, err error) {
+// stageMemrayLib puts the content of src at path under root and returns a function that reverts
+// this. It moves an existing file aside and never writes to it, because a process of the target
+// may have it mapped. If the agent is killed before the revert, the original stays next to path
+// as *.orig. It also stays there if another agent has replaced the file at path: the revert then
+// changes nothing, because it could put the library of an agent over the original.
+func stageMemrayLib(root *os.Root, path string, src io.Reader) (undo func() error, err error) {
 	name := nameInRoot(path)
 	if err := root.MkdirAll(filepath.Dir(name), 0755); err != nil {
 		return nil, err
@@ -159,15 +144,31 @@ func stageMemrayLib(root *os.Root, path string, data []byte) (undo func() error,
 
 	unique := name + "." + rand.Text()
 	staged, backup := unique+".tmp", unique+".orig"
-	if err := createInRoot(root, staged, data); err != nil {
+	stagedInfo, err := file.CreateInRoot(root, staged, src, 0755)
+	if err != nil {
 		return nil, err
 	}
-	undo = func() error { return root.Remove(name) }
 	if exists {
 		if err := root.Rename(name, backup); err != nil {
 			return nil, withUndoError(err, root.Remove(staged))
 		}
-		undo = func() error { return root.Rename(backup, name) }
+	}
+	undo = func() error {
+		current, err := root.Lstat(name)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		replaced := err == nil && !os.SameFile(stagedInfo, current)
+		switch {
+		case replaced && exists:
+			return fmt.Errorf("%s was replaced after staging, the original stays at /%s", path, backup)
+		case replaced:
+			return fmt.Errorf("%s was replaced after staging", path)
+		case exists:
+			return root.Rename(backup, name)
+		default:
+			return root.Remove(name)
+		}
 	}
 	if err := root.Rename(staged, name); err != nil {
 		if exists {
@@ -207,7 +208,19 @@ func fillMemrayDir(root *os.Root, name string, src string, uid int) error {
 	if err := file.CopyDir(src, dir); err != nil {
 		return err
 	}
-	return dir.Chown(".", uid, -1)
+	return chownMemrayDir(dir, uid)
+}
+
+// stageRawFile removes the raw file of a previous run from path under root. The returned function
+// removes the raw file that the tracker writes there.
+func stageRawFile(root *os.Root, path string) (undo func() error, err error) {
+	undo = func() error {
+		if err := root.Remove(nameInRoot(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	return undo, undo()
 }
 
 // checkNewDir verifies that dir is the directory that the agent has just created. In a /tmp
@@ -241,13 +254,38 @@ type memrayStage struct {
 	undo func() error
 }
 
+// revertMemrayStage reverts the stage for key once: a later call for the same stage does nothing.
+// The caller holds memrayStagesMu.
+func revertMemrayStage(key string, s *memrayStage) {
+	if memrayStages[key] != s {
+		return
+	}
+	delete(memrayStages, key)
+	if err := s.undo(); err != nil {
+		log.WarningLogLn(fmt.Sprintf("could not clean up %s in the target (it may remain staged): %s", s.path, err))
+	}
+	_ = s.root.Close()
+}
+
+// closeMemrayStages reverts all stages and makes new ones fail. On SIGTERM, the agent exits right
+// after CleanUp, so the deferred releases do not run and nobody would revert a new stage.
+func closeMemrayStages() {
+	memrayStagesMu.Lock()
+	defer memrayStagesMu.Unlock()
+	memrayStagesClosed = true
+	for key, s := range memrayStages {
+		revertMemrayStage(key, s)
+	}
+}
+
 // Multiple PIDs from the same container share a mount namespace, so path under each PID's root is
 // the same physical file. The stages are ref-counted by key: the first caller stages the files,
 // subsequent callers increment the counter, and the last release reverts the staging. The revert
 // goes through the root that the first caller opened, which stays valid after that PID exits.
 var (
-	memrayStagesMu sync.Mutex
-	memrayStages   = map[string]*memrayStage{}
+	memrayStagesMu     sync.Mutex
+	memrayStages       = map[string]*memrayStage{}
+	memrayStagesClosed bool
 )
 
 // acquireMemrayStage returns the path of the stage for key and a function that releases it.
@@ -255,6 +293,9 @@ var (
 func acquireMemrayStage(pid string, key string, path string, stage func(root *os.Root, path string) (func() error, error)) (string, func(), error) {
 	memrayStagesMu.Lock()
 	defer memrayStagesMu.Unlock()
+	if memrayStagesClosed {
+		return "", nil, fmt.Errorf("could not stage %s: the agent is stopping", path)
+	}
 	s := memrayStages[key]
 	if s == nil {
 		root, err := os.OpenRoot(targetRootPath(pid))
@@ -275,14 +316,9 @@ func acquireMemrayStage(pid string, key string, path string, stage func(root *os
 		memrayStagesMu.Lock()
 		defer memrayStagesMu.Unlock()
 		s.refs--
-		if s.refs > 0 {
-			return
+		if s.refs == 0 {
+			revertMemrayStage(key, s)
 		}
-		if err := s.undo(); err != nil {
-			log.WarningLogLn(fmt.Sprintf("could not clean up %s in the target (it may remain staged): %s", s.path, err))
-		}
-		_ = s.root.Close()
-		delete(memrayStages, key)
 	}, nil
 }
 
@@ -329,7 +365,7 @@ var stageMemrayPackage = func(pid string) (string, func(), error) {
 	}
 
 	_, releaseLib, err := acquireMemrayStage(pid, libSrc, libSrc, func(root *os.Root, path string) (func() error, error) {
-		return stageMemrayLib(root, path, libData)
+		return stageMemrayLib(root, path, bytes.NewReader(libData))
 	})
 	if err != nil {
 		return "", nil, err
@@ -391,20 +427,6 @@ func openRegularInTarget(pid string, path string) (*os.File, error) {
 		return nil, err
 	}
 	return f, nil
-}
-
-// removeInTarget removes path under the target's root. A missing file is not an error, but a
-// missing root is: it means that the target has exited.
-func removeInTarget(pid string, path string) error {
-	root, err := os.OpenRoot(targetRootPath(pid))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = root.Close() }()
-	if err := root.Remove(nameInRoot(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
 }
 
 // checkRawFile verifies that the raw file exists in the target and is a regular file. Exposed as
@@ -532,13 +554,15 @@ func (p *memrayManager) invoke(job *job.ProfilingJob, pid string) (error, time.D
 	// The tracker (--aggregate) writes the raw file to its own /tmp (target's mount namespace).
 	// Clean both locations before running to avoid "file exists" errors from prior runs.
 	_ = file.Remove(rawFileName)
-	if err := removeInTarget(pid, rawFileName); err != nil {
+	_, removeRawFile, err := acquireMemrayStage(pid, rawFileName, rawFileName, stageRawFile)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			log.WarningLogLn(fmt.Sprintf("PID %s no longer exists, skipping: %s", pid, err))
 			return nil, time.Since(start)
 		}
 		return errors.Wrapf(err, "could not remove previous raw file for PID %s", pid), time.Since(start)
 	}
+	defer removeRawFile()
 
 	cmd := memrayCommand(p.commander, job, pid, rawFileName, stagingDir)
 	cmd.Stdout = &out
@@ -590,10 +614,8 @@ func (p *memrayManager) invoke(job *job.ProfilingJob, pid string) (error, time.D
 	err = handleReport(p.commander, job, pid, rawFileName, resultFileName)
 	if err != nil {
 		log.ErrorLogLn(fmt.Sprintf("could not generate report (PID: %s): %s", pid, err.Error()))
-		_ = removeInTarget(pid, rawFileName)
 		return err, time.Since(start)
 	}
-	_ = removeInTarget(pid, rawFileName)
 
 	return p.publisher.Do(job.Compressor, resultFileName, job.OutputType), time.Since(start)
 }
@@ -670,6 +692,7 @@ var handleReport = func(commander executil.Commander, job *job.ProfilingJob, pid
 }
 
 func (p *MemrayProfiler) CleanUp(*job.ProfilingJob) error {
+	closeMemrayStages()
 	file.RemoveAll(common.TmpDir(), config.ProfilingPrefix)
 
 	return nil

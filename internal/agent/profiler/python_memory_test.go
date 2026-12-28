@@ -308,6 +308,7 @@ func TestMemrayProfiler_Invoke(t *testing.T) {
 }
 
 func TestMemrayProfiler_CleanUp(t *testing.T) {
+	t.Cleanup(func() { memrayStagesClosed = false })
 	type fields struct {
 		MemrayProfiler *MemrayProfiler
 	}

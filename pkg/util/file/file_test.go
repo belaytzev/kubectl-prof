@@ -2,6 +2,7 @@ package file
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -732,6 +733,53 @@ func copyDirToRoot(src, dst string) error {
 	}
 	defer func() { _ = root.Close() }()
 	return CopyDir(src, root)
+}
+
+type readerFunc func(p []byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestCreateInRoot(t *testing.T) {
+	newRoot := func(t *testing.T) *os.Root {
+		root, err := os.OpenRoot(t.TempDir())
+		assert.NoError(t, err)
+		t.Cleanup(func() { _ = root.Close() })
+		return root
+	}
+
+	t.Run("should return the info of the new file", func(t *testing.T) {
+		root := newRoot(t)
+
+		info, err := CreateInRoot(root, "file", strings.NewReader("new"), 0600)
+
+		assert.NoError(t, err)
+		got, err := root.Lstat("file")
+		assert.NoError(t, err)
+		assert.True(t, os.SameFile(info, got))
+		assert.Equal(t, int64(3), got.Size())
+		assert.Equal(t, os.FileMode(0600), got.Mode())
+	})
+
+	t.Run("should remove the file when the write fails", func(t *testing.T) {
+		root := newRoot(t)
+		src := readerFunc(func(p []byte) (int, error) { return copy(p, "part"), assert.AnError })
+
+		_, err := CreateInRoot(root, "file", src, 0600)
+
+		assert.ErrorIs(t, err, assert.AnError)
+		_, err = root.Lstat("file")
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	t.Run("should report a failed undo", func(t *testing.T) {
+		root := newRoot(t)
+		src := readerFunc(func([]byte) (int, error) { return 0, errors.Join(assert.AnError, root.Remove("file")) })
+
+		_, err := CreateInRoot(root, "file", src, 0600)
+
+		assert.ErrorIs(t, err, assert.AnError)
+		assert.ErrorContains(t, err, "undo failed")
+	})
 }
 
 func TestCopyDir_existingEntry(t *testing.T) {
