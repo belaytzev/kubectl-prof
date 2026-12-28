@@ -170,10 +170,10 @@ func Move(src, dst string) error {
 	return os.Rename(src, dst)
 }
 
-// CopyDir recursively copies a directory tree from src to dst,
-// preserving file permissions. The destination directory is created
-// if it does not exist.
-func CopyDir(src, dst string) error {
+// CopyDir recursively copies the content of the src directory into dst,
+// preserving file permissions. An entry that already exists in dst is an
+// error, and a symbolic link in dst is never followed.
+func CopyDir(src string, dst *os.Root) error {
 	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -182,9 +182,11 @@ func CopyDir(src, dst string) error {
 		if err != nil {
 			return err
 		}
-		dstPath := filepath.Join(dst, relPath)
 		if d.IsDir() {
-			return os.MkdirAll(dstPath, 0755)
+			if relPath == "." {
+				return nil
+			}
+			return dst.Mkdir(relPath, 0755)
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -194,7 +196,15 @@ func CopyDir(src, dst string) error {
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(dstPath, data, info.Mode())
+		f, err := dst.OpenFile(relPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
+		if err != nil {
+			return err
+		}
+		_, err = f.Write(data)
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+		return err
 	})
 }
 

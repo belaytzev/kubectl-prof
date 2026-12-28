@@ -50,6 +50,12 @@ func readTargetCreds(pid string) (targetCreds, error) {
 	return creds, nil
 }
 
+// TargetUID returns the filesystem user ID of the target process.
+func TargetUID(pid string) (int, error) {
+	creds, err := readTargetCreds(pid)
+	return creds.uid, err
+}
+
 func parseTargetCreds(r io.Reader) (targetCreds, error) {
 	var err error
 	creds := targetCreds{uid: -1, gid: -1}
